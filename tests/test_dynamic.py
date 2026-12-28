@@ -136,3 +136,29 @@ class Reference(unittest.TestCase):
         altered = signals(history, "2026-12-26")
         for asset in ASSETS:
             pd.testing.assert_frame_equal(frames[asset], altered[asset])
+
+
+class DashboardHosts(unittest.TestCase):
+    def test_only_configured_hosts_are_served(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        from astra import dashboard
+
+        with patch.object(dashboard, "HOSTS", ("bot.example",)):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_address[1]}/"
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(urllib.request.Request(url, headers={"Host": "localhost"}))
+                self.assertEqual(denied.exception.code, 403)
+                page = urllib.request.urlopen(urllib.request.Request(url, headers={"Host": "bot.example"}))
+                self.assertEqual(page.status, 200)
+                self.assertIn("frame-ancestors 'none'", page.headers["Content-Security-Policy"])
+            finally:
+                server.shutdown()
+                server.server_close()

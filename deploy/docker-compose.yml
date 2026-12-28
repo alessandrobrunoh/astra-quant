@@ -1,0 +1,123 @@
+# Astra Quant production stack: dynamic (V10 Dynamic paper worker) and dashboard (read-only web monitor).
+# Public URL: https://bot.alessandrobrunoh.it (APP_DOMAIN), routed by Traefik on the external network `proxy`
+# (entrypoint `websecure`, certificate resolver `le`). Only the dashboard is routed; the worker has no inbound path.
+#
+#   cp deploy/.env.example deploy/.env        # then set DASHBOARD_USERS (chmod 600)
+#   docker compose -f deploy/docker-compose.yml build
+#   docker compose -f deploy/docker-compose.yml up -d
+#
+# Only the explicitly requested account-check job mounts the private credentials file.
+# The two long-running services remain paper-only. No unattended order submission.
+#
+# Hardening: no published ports (Traefik is the only way in), read-only root filesystems, no Linux capabilities,
+# no-new-privileges, a non-root user (uid 10001), memory/pid limits, rotated logs. SQLite lives in a named volume
+# that only the worker may write; the dashboard mounts it read-only.
+#
+# Needs Docker Compose 2.24+.
+
+name: astra-quant
+
+x-hardened: &hardened
+  restart: unless-stopped
+  init: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "5"
+
+x-image: &image
+  image: ghcr.io/alessandrobrunoh/astra-quant:${IMAGE_TAG:-latest}
+  build:
+    context: ..
+
+services:
+  dynamic:
+    <<: [*hardened, *image]
+    container_name: astra-quant-dynamic
+    environment:
+      TAKER_FEE: ${TAKER_FEE:-0.0005}
+    volumes:
+      - ${PAPER_STORAGE:-paper}:/data
+    # Marks stale data, unresolved cycle errors or a stopped ledger; Compose does not restart on unhealthy.
+    healthcheck:
+      test: ["CMD", "python", "-m", "astra", "status"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      # First start downloads Coinbase history back to 2017 and rebuilds the indicator memory.
+      start_period: 300s
+    mem_limit: 512m
+    pids_limit: 64
+    networks: [proxy]
+
+  dashboard:
+    <<: [*hardened, *image]
+    container_name: astra-quant-dashboard
+    entrypoint: ["python", "-m", "astra.dashboard"]
+    environment:
+      DASHBOARD_BIND: 0.0.0.0
+      # The page answers only these Host names; Traefik forwards the public one.
+      DASHBOARD_HOSTS: ${APP_DOMAIN:-bot.alessandrobrunoh.it}
+    volumes:
+      - ${PAPER_STORAGE:-paper}:/data:ro
+    depends_on:
+      dynamic:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=5)\""]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 256m
+    pids_limit: 64
+    networks: [proxy]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.routers.astra-dashboard.rule=Host(`${APP_DOMAIN:-bot.alessandrobrunoh.it}`)
+      - traefik.http.routers.astra-dashboard.entrypoints=websecure
+      - traefik.http.routers.astra-dashboard.tls=true
+      - traefik.http.routers.astra-dashboard.tls.certresolver=le
+      # The monitor has no login of its own: Traefik basic auth is the only access control.
+      - traefik.http.routers.astra-dashboard.middlewares=astra-dashboard-auth,astra-dashboard-headers
+      - traefik.http.middlewares.astra-dashboard-auth.basicauth.users=${DASHBOARD_USERS:?Set DASHBOARD_USERS in deploy/.env}
+      # The page sets CSP; HSTS belongs on the TLS terminator.
+      - traefik.http.middlewares.astra-dashboard-headers.headers.stsSeconds=31536000
+      - traefik.http.middlewares.astra-dashboard-headers.headers.stsIncludeSubdomains=true
+      - traefik.http.services.astra-dashboard.loadbalancer.server.port=8787
+
+  account-check:
+    <<: [*hardened, *image]
+    profiles: [account]
+    restart: "no"
+    entrypoint: ["python", "-m", "astra.live", "status"]
+    user: "${OPERATOR_UID:-10001}:${OPERATOR_GID:-10001}"
+    volumes:
+      - ${PAPER_STORAGE:-paper}:/data:ro
+      - type: bind
+        source: ${KRAKEN_ENV_FILE:-../.env}
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../live-state
+        target: /app/live-state
+        bind:
+          create_host_path: false
+    labels:
+      traefik.enable: "false"
+    mem_limit: 256m
+    pids_limit: 32
+
+volumes:
+  paper:
+
+networks:
+  proxy:
+    external: true

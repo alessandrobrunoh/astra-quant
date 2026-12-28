@@ -1,18 +1,43 @@
 # Astra Quant — V10 Dynamic
 
-Single-strategy, **paper-only** BTC and ETH simulator for a continuously running Linux host. It reads public market data over HTTPS and records simulated fills locally. There are no private exchange endpoints, API keys, real orders or live trading switch. Neither Kraken CLI nor OpenMarket is required on the host.
+Single-strategy BTC and ETH simulator for a continuously running Linux host. **Compose runs paper trading only.** Neither container needs secrets or Kraken CLI. A separate, optional supervised host command can access Kraken Futures production. It is not a daemon; the worker and dashboard never trigger it.
 
 The default **Shadow $11** portfolio converts USD 11 to EUR at the first successful market snapshot, then keeps that initial EUR basis across restarts. It is a fixed simulated budget, not a connection to a private account. Changes in free margin or FX do not reset it. On upgrade it starts at the next sample without fabricating past positions. Below-step decisions leave positions unchanged without fees.
 
 Three independent EUR 100, 250 and 500 reference portfolios run the **same Dynamic signal**. Each portfolio starts half in each asset's virtual ledger. Ledgers compound independently, without transfers, annual resets or buying spot assets. The amounts are not funds to deposit.
 
-## Deploy with Docker Compose
+## Production stack on a VPS (Komodo + Traefik)
 
-No `.env` is required. To override defaults, run `cp .env.example .env` once before deployment and edit `DASHBOARD_PORT` (default 8787) or `TAKER_FEE` (default 0.0005). Compose reads `.env` automatically; direct Python commands use exported environment variables instead. **Do not create or supply Kraken Spot or Futures credentials.** Both feeds are public.
+`deploy/docker-compose.yml` is the public deployment: the same two hardened containers behind the Traefik edge proxy, at **https://bot.alessandrobrunoh.it**. Nothing is published; Traefik (external network `proxy`, entrypoint `websecure`, certificate resolver `le`) is the only way in, and it reaches the dashboard on port 8787. The worker has no inbound path. Both containers run as UID 10001 with a read-only root filesystem, no capabilities, `no-new-privileges`, memory and PID limits, and rotated logs. SQLite stays in the `paper` volume: writable by the worker, read-only for the dashboard. No Kraken credentials are involved; the stack is paper-only.
+
+```sh
+cp deploy/.env.example deploy/.env      # chmod 600, then set DASHBOARD_USERS
+docker compose -f deploy/docker-compose.yml build
+docker compose -f deploy/docker-compose.yml up -d
+docker compose -f deploy/docker-compose.yml ps
+```
+
+Compose reads `deploy/.env` next to the file. In Komodo, point the stack at the repository with `deploy/docker-compose.yml` as the compose path and paste the same variables into its environment, or keep `deploy/.env` on the server. Settings:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `APP_DOMAIN` | `bot.alessandrobrunoh.it` | Router rule and the only `Host` the dashboard answers |
+| `DASHBOARD_USERS` | required | Traefik basic-auth users, comma-separated `user:hash` |
+| `IMAGE_TAG` | `latest` | Image tag built or pulled for both containers |
+| `TAKER_FEE` | `0.0005` | Simulated taker fee per fill |
+
+The dashboard has no login of its own, so Traefik basic auth is its only access control and the `:?` check stops Compose if it is unset. Generate a hash with `openssl passwd -apr1` and use a long password without commas, spaces or `:`. Compose interpolates `$` in `.env`, so **every `$` of the hash must be written as `$$`** (`admin:$$apr1$$...`); the container then receives the real `$`. The hash is passed to the Traefik container as a label: treat it as a secret and never commit `deploy/.env`. Create the DNS record for the domain before the first start so the certificate is issued; while issuance is pending the router answers with Traefik's default certificate.
+
+The dashboard starts only after the worker reports healthy, and `docker compose ... ps` shows both health checks. The worker's `start_period` is five minutes because the first start downloads Coinbase history back to 2017. To inspect or back up, use the same `docker compose -f deploy/docker-compose.yml exec ...` commands described below. With a remote Docker context, prefix them with `docker context use <name>` or `DOCKER_HOST`.
+
+## Operating the stack
+
+`deploy/docker-compose.yml` is the only Compose file. The commands below assume the following export from the repository root. Keep Traefik settings in `deploy/.env`, separate from any local exchange credentials. To reuse an existing repository-root `data/paper.sqlite`, set `PAPER_STORAGE=../data` in `deploy/.env` **before** starting the stack. Do not start a second writer.
 
 Use Docker Engine with Compose v2 or newer. Enable Docker at boot, synchronize the host clock with NTP, keep the machine awake and allow outbound HTTPS to `api.exchange.coinbase.com`, `futures.kraken.com` and `api.kraken.com`. Run from the repository root:
 
 ```sh
+export COMPOSE_FILE=deploy/docker-compose.yml
 docker compose config -q
 docker compose up -d --build
 docker compose logs -f --tail=30 dynamic
@@ -22,13 +47,13 @@ Ctrl-C exits log viewing, not the service. First startup downloads daily Coinbas
 
 ### Private web dashboard
 
-Open **http://127.0.0.1:8787/** on the host. For a remote machine run this on your laptop, keep SSH connected and open the same local URL:
+Compose serves the dashboard through Traefik only. For a local Python worker without Docker, run `python -m astra.dashboard` in a second terminal with the same `ASTRA_DATA` as the worker. Open **http://127.0.0.1:8787/** on that host. For a remote Python process, keep this SSH tunnel connected:
 
 ```sh
 ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server
 ```
 
-Replace the last `8787` with the server's `DASHBOARD_PORT` if changed. The dashboard has no login: keep it on loopback, use a trusted host and never forward its port publicly. Local users can read it. It runs in its own container with a read-only database mount; stopping it (`docker compose stop dashboard`) does not stop Dynamic. To run without Docker, use `python -m astra.dashboard` in a second terminal with the same `ASTRA_DATA` as the worker; `PORT` overrides the local port.
+`PORT` overrides the Python server's local port. The dashboard has no login of its own: keep it on loopback or behind authenticated Traefik. Stopping the dashboard does not stop Dynamic.
 
 Select starting capital and a chart range. The page refreshes every minute. The 24H chart uses intraday samples; longer ranges show completed UTC days and the latest sample. Summary returns, drawdowns and transaction costs are since inception, not limited to the chart window. Funding is cumulative from the displayed timestamp (older journals start counting on upgrade). Signed exposure and negative funding costs indicate short exposure and funding received respectively. The decision log includes skipped orders.
 
@@ -70,6 +95,41 @@ docker compose exec dynamic python -c 'import sqlite3; db=sqlite3.connect("file:
 ```
 
 Timestamps are Unix seconds. `candles` stores normalized source rows, `signals` stores daily indicators and weights, `decisions` includes fills and below-step skips, `samples` stores quotes, FX, version, fee, funding, positions and portfolio equity, `closes` records completed days and `errors` records failures. Decisions and the corresponding sample commit together. The current strategy version is `dynamic-1`; use a new journal when changing strategy rules.
+
+## Optional supervised Kraken Futures host process
+
+For a **one-shot production account status**, explicitly run the `account-check` service in the `account` profile. This runs `astra.live status`, not the readiness check or an order loop. It reads the same paper storage as the worker. Only the temporary job mounts the root `.env` read-only (override its path via `KRAKEN_ENV_FILE`). Use a dedicated query-only Futures key: the mount protects the file from writes but does not restrict exchange permissions. Never copy credentials into a Docker image, Traefik labels or `deploy/.env`.
+
+```sh
+chmod 600 .env
+mkdir -p live-state
+export OPERATOR_UID=$(id -u) OPERATOR_GID=$(id -g)
+docker compose -f deploy/docker-compose.yml run --build --no-deps --rm -T account-check
+```
+
+Account, positions, open orders, fills, cancellation timer and order submission use signed HTTPS directly to `https://futures.kraken.com/derivatives/api/v3/`. No CLI binary is installed in Docker. The client signs the exact URL-encoded body, uses nanosecond nonces and does not follow redirects or automatically retry. The status command only reads the exchange. A `STOP` after the account summary indicates a local reconciliation failure. A successful status does **not** mean trading is authorized.
+
+**Production, not a sandbox.** `python -m astra.live` runs separately on a trusted host with the Python dependencies below. Only the local workspace and Lab evidence checks require Kraken CLI, not exchange access. Never schedule it. Use one dedicated account, one host and one persistent checkout. Do not mix in discretionary trades or switch accounts. The **estimated gross notional** limit at review time is the account's margin equity. Funding, fees, price movement, liquidation and cross collateral can affect other funds; this is not an exchange loss guarantee. The dashboard displays simulated positions only.
+
+The host reads `KRAKEN_FUTURES_API_KEY` and `KRAKEN_FUTURES_API_SECRET` from the process environment or plain assignments in an ignored, owner-only `.env`. Never paste secrets into commands, the README or tickets. Prefer read-only credentials for inspection. Never grant withdrawals or transfers. Use the same `ASTRA_DATA` directory as the running worker. `PAPER_STORAGE=../data` shares the host journal instead of the named volume; pre-create the directory with write access for UID 10001 and read access for the operator. Switching storage does not migrate an existing journal.
+
+Read-only production checks (no order submission):
+
+```sh
+python -m astra.live status
+python -m astra.live check
+```
+
+**Compatibility warning — Kraken CLI 0.5.1:** These are local Astra safeguards, not exchange account requirements. The [workspace implementation](https://github.com/krakenfx/kraken-cli/blob/v0.5.1/crates/kraken-workspace/src/lib.rs#L70-L74) rejects Futures paper mutations in named workspaces. The [Lab scorer](https://github.com/krakenfx/kraken-cli/blob/v0.5.1/crates/kraken-lab/src/trades.rs#L19) handles spot paper lots. Neither the Astra SQLite journal nor a spot experiment is valid evidence for this perpetual strategy. Do not promote a spot substitute. A compatible Futures session recorder, strategy driver and verified scorer are required before supervised execution can be enabled. Completing the week alone will not unlock it.
+
+`status` reads margin, positions and open orders, checking them against `live-state/live.sqlite`. Protect and back up that directory separately. `check` additionally requires:
+
+- Fresh unpaused Dynamic signals, no unresolved worker error and seven days of continuous shadow history (maximum gap 420 seconds) with positive net return. Archive replays do not count.
+- A separately approved Kraken workspace `astra-dynamic` in live mode and a sealed Lab experiment of the same name. The host checks `workspace list`, `lab show` and `lab compare`. At least two distinct sessions must pass, including a live-market paper run. Review the sealed strategy, evidence and replay caveats independently. The application cannot create this evidence or promote the workspace. Missing CLI support or unexpected output blocks review.
+
+`review --asset BTC` or `review --asset ETH` on the same host command is **not a dry run**. Only use after independent validation of Kraken's execution and recovery responses. It refreshes Kraken margin equity and allocates half to each asset's target. Increases require enough free margin for the full incremental order notional plus a buffer, sufficient depth, and compliance with per-asset and gross exposure limits. Free margin is not the sizing base because opening a position consumes it; leveraged buying power and the fixed paper budget do not determine live size. Shadow history still gates readiness. Only a typed confirmation in an interactive terminal can authorize the displayed fill-or-kill limit order **and** an account-wide 60-second `cancel-after` timer. A changed proposal expires. The timer can cancel unrelated resting orders; it does not close positions. There is no automatic exit or loss stop. Supervise positions directly in Kraken, including when a gate, outage or pause prevents local review.
+
+Before any mutation an intent is durably reserved per UTC day and asset. Reversals only flatten via reduce-only; the next opening must wait. A timeout, rejection, partial or ambiguous result blocks further activity. `recover` reads recent fills and can mark a pending intent filled only with the recorded exchange ID, exact quantity, symbol, side and matching account positions. It never submits orders. If evidence is missing or conflicting, audit the client ID, exchange history and journal manually. Never discard the database or retry blindly. Production submission, timer and recovery need end-to-end verification; automated tests mock these calls.
 
 ## Local use and verification
 

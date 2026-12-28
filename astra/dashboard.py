@@ -1,4 +1,4 @@
-"""Loopback-only paper monitor. No imports from the execution service."""
+"""Read-only paper monitor. No imports from the execution service."""
 
 import json
 import logging
@@ -16,6 +16,8 @@ from urllib.request import Request, urlopen
 from . import ASSETS, CAPITALS, SHADOW_USD, STEPS
 
 DATA = Path(os.getenv("ASTRA_DATA", "data")) / "paper.sqlite"
+# Hosts allowed to serve the page; a reverse proxy forwards the public hostname.
+HOSTS = tuple(h.strip() for h in os.getenv("DASHBOARD_HOSTS", "127.0.0.1,localhost").split(",") if h.strip())
 PAGE = Path(__file__).with_name("dashboard.html").read_bytes()
 DAY = 86400
 
@@ -94,7 +96,9 @@ def benchmarks():
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.headers.get("Host", "").split(":")[0] not in ("127.0.0.1", "localhost"):
+        if self.path == "/health":
+            return self.reply(b"ok", "text/plain")
+        if self.headers.get("Host", "").split(":")[0] not in HOSTS:
             return self.send_error(403)
         try:
             if self.path == "/":
