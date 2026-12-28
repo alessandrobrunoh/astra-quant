@@ -17,11 +17,18 @@ import uuid
 from . import ASSETS, STEPS, broker, market, notify, telegram
 from .broker import Blocked
 
-# Emergency stop resting on Kraken, as a distance from the average entry price.
-STOP = Decimal("0.20")
-STOP_PREFIX = "astra-stop-"
+# Assets with real orders; equity is split equally between them. The paper ledgers keep both.
+TRADED = ("BTC",)
+# Exits resting on Kraken, in daily volatilities (20-day sigma) from the average entry price.
+STOP_SIGMAS, TAKE_SIGMAS = Decimal(4), Decimal(6)
+STOP_MIN, STOP_MAX, TAKE_MAX = Decimal("0.05"), Decimal("0.12"), Decimal("0.5")
+MAINTENANCE = Decimal("0.05")  # of notional; observed on PF_XBTUSD
+DEFAULT_SIGMA = Decimal("0.03")  # only when no paper sample is readable
+# kind: client ID prefix, type sent, types reported by openorders, label
+EXITS = {"stop": ("astra-stop-", "stp", ("stop", "stp"), "STOP LOSS"),
+         "take": ("astra-tp-", "take_profit", ("take_profit",), "TAKE PROFIT")}
 TICKS = {"BTC": Decimal("1"), "ETH": Decimal("0.1")}
-QUIET = ("No executable change at the contract step", "Already submitted today", "Stopped out today")
+QUIET = ("No executable change at the contract step", "Already submitted today", "Exit executed today")
 
 
 def number(value):
@@ -39,8 +46,9 @@ def account():
     if not isinstance(orders, list) or not isinstance(positions, list):
         raise Blocked("Missing positions or order data")
     sizes = dict.fromkeys(ASSETS, Decimal(0))
-    entry = {}
-    stops = [o for o in orders if str(o.get("cliOrdId", "")).startswith(STOP_PREFIX)
+    entry, leverage = {}, {}
+    prefixes = tuple(prefix for prefix, *_ in EXITS.values())
+    stops = [o for o in orders if str(o.get("cliOrdId", "")).startswith(prefixes)
              and o.get("reduceOnly") is True and o["symbol"] in market.SYMBOL.values()]
     seen = set()
     for pos in positions:
@@ -50,10 +58,12 @@ def account():
         seen.add(asset)
         sizes[asset] = number(pos["size"]).copy_abs() * (1 if pos["side"] == "long" else -1)
         entry[asset] = number(pos["price"])
-    # "orders" counts only orders that are not our own protective stops.
+        # Present only for isolated margin, where liquidation is much closer.
+        leverage[asset] = number(pos.get("maxFixedLeverage") or 0)
+    # "orders" counts only orders that are not our own exits.
     return dict(margin=number(flex["availableMargin"]), equity=number(flex["marginEquity"]),
                 maintenance=number(flex["maintenanceMargin"]), orders=len(orders)-len(stops),
-                sizes=sizes, entry=entry, stops=stops)
+                sizes=sizes, entry=entry, leverage=leverage, stops=stops)
 
 
 def journal(path):
@@ -87,7 +97,8 @@ def reconcile(db, actual):
     row = db.execute("SELECT client FROM intents WHERE status!='filled'").fetchone()
     if row:
         raise Blocked(f"Unresolved intent {row[0]}; inspect fills, never resubmit blindly")
-    if expected_sizes(db)[0] != actual["sizes"]:
+    expected = expected_sizes(db)[0]
+    if any(expected[s] != actual["sizes"][s] for s in TRADED):
         raise Blocked("Position drift versus local journal; no automatic correction")
 
 
@@ -107,82 +118,113 @@ def settle_stops(db, actual):
     for client, asset, side, size, price, created, exchange_id in missing:
         expected, last = expected_sizes(db)
         level, sign = number(price), 1 if side == "buy" else -1
-        # Kraken does not document whether a triggered stop keeps its IDs, so also
-        # accept later fills on the same side at the stop price or beyond.
+        kind = next(k for k, (prefix, *_) in EXITS.items() if client.startswith(prefix))
+        beyond = sign if kind == "stop" else -sign
+        # Kraken does not document whether a triggered exit keeps its IDs, so also
+        # accept later fills on the same side at the trigger price or beyond.
         mine = [f for f in fills if f["symbol"] == market.SYMBOL[asset] and f["side"] == side
                 and (f.get("cliOrdId") == client or (exchange_id and f["order_id"] == exchange_id)
                      or (f["fillTime"] >= created
-                         and (number(f["price"]) - level) * sign >= -level * Decimal(".01")))]
+                         and (number(f["price"]) - level) * beyond >= -level * Decimal(".01")))]
         filled = sum((number(f["size"]) for f in mine), Decimal(0)) * sign
         if filled and expected[asset] + filled == actual["sizes"][asset]:
             with db:
                 db.execute("UPDATE stops SET status='triggered',day=?,intent=?,filled=? WHERE client=?",
                            (int(time.time()) // market.DAY, last[asset], str(filled), client))
-            event(db, "stop", f"{asset} stop eseguito: {side} {abs(filled)} @ {mine[0]['price']}")
-            notify.send(f"STOP LOSS ESEGUITO {asset}\n{side} {abs(filled)} @ {mine[0]['price']}\n"
+            label = EXITS[kind][3]
+            event(db, "stop", f"{asset} {label} eseguito: {side} {abs(filled)} @ {mine[0]['price']}")
+            notify.send(f"{label} ESEGUITO {asset}\n{side} {abs(filled)} @ {mine[0]['price']}\n"
                         "Nessun nuovo ordine su questo asset fino a domani (UTC).")
-        elif expected[asset] == actual["sizes"][asset]:
+        elif asset not in TRADED or expected[asset] == actual["sizes"][asset]:
             with db:
                 db.execute("UPDATE stops SET status='gone' WHERE client=?", (client,))
 
 
-def wanted_stop(asset, held, entry):
-    """Closing side, full size and trigger price for the current position."""
-    price = entry * (1 - STOP if held > 0 else 1 + STOP)
-    price = (price / TICKS[asset]).quantize(Decimal(1), ROUND_HALF_UP) * TICKS[asset]
-    return "sell" if held > 0 else "buy", abs(held), price
+def latest_sigma(directory, asset):
+    """Daily volatility from the last paper sample, even if stale; None if unreadable."""
+    try:
+        path = (directory / "paper.sqlite").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            row = db.execute("SELECT payload FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
+        sigma = number(json.loads(row[0])["signals"][asset]["sigma"])
+        return sigma if 0 < sigma < 1 else None
+    except (Blocked, sqlite3.Error, OSError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
 
 
-def protects(order, asset, side, size, price):
-    # Kraken's average entry can move slightly: only replace a stop that is 1% off.
-    return (order["symbol"] == market.SYMBOL[asset] and order["side"] == side
-            and order["orderType"] in ("stop", "stp") and number(order["unfilledSize"]) == size
-            and abs(number(order["stopPrice"]) - price) <= price * Decimal(".01"))
+def wanted_exits(asset, held, entry, sigma, leverage=0):
+    """Closing side, full size and trigger prices for the current position."""
+    stop = min(STOP_MAX, max(STOP_MIN, STOP_SIGMAS * sigma))
+    if leverage:
+        # Isolated margin: exit within 80% of the way to liquidation.
+        room = 1 / leverage - MAINTENANCE
+        if room <= 0:
+            raise Blocked(f"{asset} leverage {leverage}x leaves no room for a stop")
+        stop = min(stop, room * Decimal("0.8"))
+    take = min(TAKE_MAX, TAKE_SIGMAS * sigma)
+    sign, tick = (1 if held > 0 else -1), TICKS[asset]
+    prices = {kind: (entry * factor / tick).quantize(Decimal(1), ROUND_HALF_UP) * tick
+              for kind, factor in (("stop", 1 - sign * stop), ("take", 1 + sign * take))}
+    return "sell" if held > 0 else "buy", abs(held), prices
 
 
-def protect(db):
-    """Keep exactly one reduce-only stop on Kraken per open position.
+def protects(order, kind, side, size, price):
+    # Avoid churn: only move an exit that is more than 1% off.
+    return (order["cliOrdId"].startswith(EXITS[kind][0]) and order["side"] == side
+            and order["orderType"] in EXITS[kind][2] and number(order["unfilledSize"]) == size
+            and (price is None or abs(number(order["stopPrice"]) - price) <= price * Decimal(".01")))
 
-    Independent of signals, pauses and journal drift. The replacement is placed
-    before the old stop is cancelled; reduce-only makes the overlap harmless.
+
+def protect(db, directory):
+    """Keep one reduce-only stop loss and one take profit on Kraken per traded position.
+
+    Prices follow volatility, so they move when the daily signal does. Independent of
+    pauses and journal drift. Replacements are placed before old exits are cancelled;
+    reduce-only makes the overlap harmless.
     """
     actual = account()
     settle_stops(db, actual)
     for asset in ASSETS:
         held = actual["sizes"][asset]
-        stops = [o for o in actual["stops"] if o["symbol"] == market.SYMBOL[asset]]
-        keep = None
+        resting = [o for o in actual["stops"] if o["symbol"] == market.SYMBOL[asset]]
+        if held and asset not in TRADED:
+            continue
+        keep = set()
         if held:
-            want = wanted_stop(asset, held, actual["entry"][asset])
-            keep = next((o["cliOrdId"] for o in stops if protects(o, asset, *want)), None)
-            if not keep:
-                keep = place_stop(db, asset, *want)
-        for order in stops:
-            if order["cliOrdId"] != keep:
+            sigma = latest_sigma(directory, asset)
+            side, size, prices = wanted_exits(asset, held, actual["entry"][asset], sigma or DEFAULT_SIGMA,
+                                              actual["leverage"][asset])
+            for kind, price in prices.items():
+                found = next((o["cliOrdId"] for o in resting
+                              if protects(o, kind, side, size, price if sigma else None)), None)
+                keep.add(found or place_exit(db, kind, asset, side, size, price))
+        for order in resting:
+            if order["cliOrdId"] not in keep:
                 status = broker.futures("cancelorder", order_id=order["order_id"])["cancelStatus"]["status"]
                 if status == "cancelled":
                     with db:
                         db.execute("UPDATE stops SET status='cancelled' WHERE client=?", (order["cliOrdId"],))
 
 
-def place_stop(db, asset, side, size, price):
-    client = f"{STOP_PREFIX}{asset}-{time.time_ns()}"
-    # An ambiguous reply is safe: the next cycle finds the stop on the book or adds one.
+def place_exit(db, kind, asset, side, size, price):
+    prefix, order_type, _, label = EXITS[kind]
+    client = f"{prefix}{asset}-{time.time_ns()}"
+    # An ambiguous reply is safe: the next cycle finds the exit on the book or adds one.
     with db:
         db.execute("INSERT INTO stops VALUES(?,?,?,?,?,?,NULL,'open',NULL,NULL,NULL)",
                    (client, asset, side, str(size), str(price),
                     time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())))
-    # No limitPrice: market on trigger, so a gap cannot leave the stop unfilled.
-    reply = broker.futures("sendorder", orderType="stp", symbol=market.SYMBOL[asset], side=side,
+    # No limitPrice: market on trigger, so a gap cannot leave the exit unfilled.
+    reply = broker.futures("sendorder", orderType=order_type, symbol=market.SYMBOL[asset], side=side,
                            size=str(size), stopPrice=str(price), triggerSignal="mark",
                            reduceOnly="true", cliOrdId=client)["sendStatus"]
     with db:
         db.execute("UPDATE stops SET exchange_id=? WHERE client=?", (reply.get("order_id"), client))
     if reply.get("status") != "placed" or not any(o["cliOrdId"] == client for o in account()["stops"]):
-        raise Blocked(f"{asset} stop not confirmed ({reply.get('status')}); position may be unprotected")
-    logging.warning("%s: STOP %s %s @ %s", asset, side, size, price)
-    event(db, "stop", f"{asset} stop attivo: {side} {size} @ {price}")
-    notify.send(f"STOP LOSS ATTIVO su Kraken\n{asset} {side} {size} @ {price}")
+        raise Blocked(f"{asset} {label} not confirmed ({reply.get('status')}); position may be unprotected")
+    logging.warning("%s: %s %s %s @ %s", asset, label, side, size, price)
+    event(db, "stop", f"{asset} {label} attivo: {side} {size} @ {price}")
+    notify.send(f"{label} ATTIVO su Kraken\n{asset} {side} {size} @ {price}")
     return client
 
 
@@ -204,7 +246,7 @@ def verified_sample(path, now):
 def plan(asset, sample, actual, books):
     """Track actual quantities, never copy a simulated order or use buying power."""
     shadow = sample["accounts"]["shadow"]
-    if any(shadow[s]["stopped"] for s in ASSETS):
+    if shadow[asset]["stopped"]:
         raise Blocked("Shadow ledger stopped")
     book = books[asset]
     mid = (number(book["ask"]) + number(book["bid"])) / 2
@@ -216,7 +258,7 @@ def plan(asset, sample, actual, books):
     # Free margin falls as positions open; don't use it as the equity base.
     # It independently gates any increase, without using leveraged buying power.
     equity = max(Decimal(0), number(actual["equity"]))
-    budget = equity / 2
+    budget = equity / len(TRADED)
     lots = (budget * target / mid - held) / step
     # Nearest contract step; round toward zero if that would breach the asset budget.
     delta = int(lots.quantize(Decimal(1), ROUND_HALF_UP)) * step
@@ -265,7 +307,7 @@ def plan_for_day(db, ts, asset, sample, actual, books):
         raise Blocked("Already submitted today")
     if db.execute("SELECT 1 FROM stops WHERE status='triggered' AND day=? AND asset=?",
                   (ts // market.DAY, asset)).fetchone():
-        raise Blocked("Stopped out today")
+        raise Blocked("Exit executed today")
     return plan(asset, sample, actual, books)
 
 
@@ -286,17 +328,17 @@ def report(db, directory, actual, command):
                 "/help  questo elenco")
     if command == "/status":
         p = ", ".join(f"{s} {a:+}" for s, a in actual["sizes"].items())
-        stops = ", ".join(f"{o['symbol']} {o['side']} {o['unfilledSize']} @ {o['stopPrice']}"
+        stops = ", ".join(f"{o['symbol']} {o['orderType']} {o['unfilledSize']} @ {o['stopPrice']}"
                           for o in actual.get("stops", [])) or "nessuno"
         return (f"*Conto Kraken Futures*\nMargine libero: {actual['margin']:.2f} USD\n"
                 f"Patrimonio: {actual['equity']:.2f} USD\nManutenzione: {actual['maintenance']:.2f} USD\n"
-                f"Ordini aperti: {actual['orders']}\nPosizioni: {p}\nStop loss: {stops}\n"
+                f"Ordini aperti: {actual['orders']}\nPosizioni: {p}\nUscite su Kraken: {stops}\n"
                 f"Stato: {'IN PAUSA' if paused(directory) else 'ATTIVO'}")
     if command == "/segnali":
         ts, sample, _, books = snapshot_for_review(db, directory)
         age = int(time.time()) - sample["ts"]
         lines = [f"Segnali di oggi (aggiornati {age}s fa, cambio {sample['fx']:.4f}):"]
-        for s in ASSETS:
+        for s in TRADED:
             t = sample["signals"][s]
             mid = (books[s]["bid"] + books[s]["ask"]) / 2
             lines.append(f"{s}: target {t['target']:+.1%} | A {t['a']:+.2f} B {t['b']:+.2f} P {t['p']:+.2f} "
@@ -395,7 +437,7 @@ def event(db, kind, message):
 def tick(db, directory):
     """One unattended pass: at most one order per UTC day and asset."""
     ts, sample, actual, books = snapshot_for_review(db, directory)
-    for asset in ASSETS:
+    for asset in TRADED:
         ts, sample, actual, books = snapshot_for_review(db, directory)
         try:
             order = plan_for_day(db, ts, asset, sample, actual, books)
@@ -416,7 +458,7 @@ def tick(db, directory):
 
 def cycle(db, directory):
     # Stops run first and last, even when signals are stale, trading is paused or an order fails.
-    for step in (lambda: protect(db), lambda: tick(db, directory), lambda: protect(db)):
+    for step in (lambda: protect(db, directory), lambda: tick(db, directory), lambda: protect(db, directory)):
         try:
             step()
         except (Blocked, OSError, sqlite3.Error, KeyError, TypeError,
@@ -430,7 +472,7 @@ def cycle(db, directory):
 def main():
     parser = argparse.ArgumentParser(description="Kraken Futures · supervised or unattended execution")
     parser.add_argument("command", choices=["status", "check", "review", "recover", "run"])
-    parser.add_argument("--asset", choices=ASSETS)
+    parser.add_argument("--asset", choices=TRADED)
     args = parser.parse_args()
     directory = Path(os.getenv("ASTRA_DATA", "data"))
     if not (directory / "paper.sqlite").is_file():
@@ -459,7 +501,7 @@ def main():
                 time.sleep(120)
         if args.command == "check":
             ts, sample, actual, books = snapshot_for_review(db, directory)
-            for asset in ASSETS:
+            for asset in TRADED:
                 try:
                     order = plan_for_day(db, ts, asset, sample, actual, books)
                 except Blocked as exc:
@@ -471,7 +513,7 @@ def main():
             raise Blocked("Interactive terminal and --asset required")
         ts, order = prepare(db, directory, args.asset)
         print("REAL FUTURES · FOK", json.dumps(order, indent=2))
-        print(f"A reduce-only stop {STOP:.0%} from entry follows. It does not guarantee the exit price.")
+        print("Reduce-only stop loss and take profit follow. They do not guarantee the exit price.")
         prompt = f"CONFIRM {order['side']} {order['size']} {order['symbol']} {order['limit']}"
         if input(f"Type {prompt} to approve both actions: ") != prompt:
             raise Blocked("Not confirmed")
@@ -481,7 +523,7 @@ def main():
         try:
             submit(db, directory, fresh, updated)
         finally:
-            protect(db)
+            protect(db, directory)
 
 
 if __name__ == "__main__":
