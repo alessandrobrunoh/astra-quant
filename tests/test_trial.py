@@ -96,6 +96,15 @@ class Trial(unittest.TestCase):
         self.assertIn("V11: ", "\n".join(trial.lines(self.directory)))
         self.assertEqual(trial.lines(self.directory / "missing"), [])
 
+    def test_telegram_command(self):
+        self.assertIn("non è ancora partita", live.report(None, self.directory / "missing", {}, "/v11"))
+        self.assertIn("/v11", live.report(None, self.directory, {}, "/help"))
+        self.tick(100, 50000)
+        self.tick(200, 45900)
+        text = live.report(None, self.directory, {}, "/v11")
+        self.assertIn("V11 stop loss: +0.0050 → +0.0000 BTC @ 45900", text)
+        self.assertIn("V10 segnale: +0.0000 → +0.0050 BTC @ 50000", text)
+
     def test_trial_failure_never_reaches_the_paper_sample(self):
         now = 5 * DAY + 100
         books = {s: dict(bid=999, ask=1001, bidSize=5, askSize=5) for s in ASSETS}

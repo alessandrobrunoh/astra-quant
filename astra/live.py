@@ -324,7 +324,7 @@ def report(db, directory, actual, command):
     if command in ("/start", "/help", "/aiuto"):
         return ("/status  conto e posizioni reali\n/segnali  cosa dice Dynamic ora\n"
                 "/ordini  ultimi ordini reali\n/errori  ultimi errori e salti\n"
-                "/paper  andamento simulato\n/pausa  blocca nuovi ordini\n/riprendi  sblocca\n"
+                "/paper  andamento simulato\n/v11  prova V11 contro V10 (simulata)\n/pausa  blocca nuovi ordini\n/riprendi  sblocca\n"
                 "/help  questo elenco")
     if command == "/status":
         p = ", ".join(f"{s} {a:+}" for s, a in actual["sizes"].items())
@@ -361,6 +361,8 @@ def report(db, directory, actual, command):
             out.append(f"{name}: {a['nav']:.2f} EUR ({a['nav']/a.get('initial', 100 if name != 'shadow' else 10.3)-1:+.2%}) "
                        f"DD {a['dd']:.2%} | " + ", ".join(f"{s} {a[s]['lots']}" for s in ASSETS))
         return "\n".join(out + trial.lines(directory))
+    if command == "/v11":
+        return "\n".join(trial.lines(directory, 10)) or "La prova V11 non è ancora partita."
     if command == "/pausa":
         Path("live-state/PAUSE").touch()
         return "Pausa attiva dal prossimo ciclo. Le posizioni restano aperte."

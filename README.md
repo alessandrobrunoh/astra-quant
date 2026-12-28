@@ -82,7 +82,7 @@ The process sleeps 120 seconds after each cycle. Compose restarts exited contain
 - **v10:** the live exits, a stop at 4 and a take profit at 6 daily volatilities from the average entry.
 - **v11:** no take profit; the stop trails the best price since entry at the same distance and never loosens.
 
-Exit prices are set once per UTC day and checked against the mid price every cycle, so spikes between two samples are missed. The isolated-margin limit on the live stop is not modelled. The trial has its own journal, `trial.sqlite`; a failure is logged and never affects the paper sample that live trading reads. It cannot send orders. Results appear in `python -m astra status` and in the Telegram `/paper` command.
+Exit prices are set once per UTC day and checked against the mid price every cycle, so spikes between two samples are missed. The isolated-margin limit on the live stop is not modelled. The trial has its own journal, `trial.sqlite`; a failure is logged and never affects the paper sample that live trading reads. It cannot send orders. Results appear in `python -m astra status` and in the Telegram `/paper` command; `/v11` adds the last simulated trades.
 
 ## Persistence and maintenance
 

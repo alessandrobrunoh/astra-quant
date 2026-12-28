@@ -7,6 +7,7 @@ signals that live trading reads. Nothing here can reach an exchange account.
 import json
 import math
 import sqlite3
+import time
 from contextlib import closing
 
 from . import STEPS, market
@@ -19,6 +20,7 @@ CAPITAL_EUR = 500
 STOP_SIGMAS, TAKE_SIGMAS = 4, 6
 STOP_MIN, STOP_MAX, TAKE_MAX = .05, .12, .5
 RULES = ("v10", "v11")
+REASONS = {"signal": "segnale", "stop": "stop loss", "take": "take profit"}
 
 
 def connect(path):
@@ -136,14 +138,16 @@ def update(db, quote, targets, fee, paused):
     return state
 
 
-def lines(directory):
-    """Readable summary for the terminal and Telegram; empty before the first sample."""
+def lines(directory, last=0):
+    """Readable summary, plus the last simulated trades; empty before the first sample."""
     path = directory / FILE
     if not path.is_file():
         return []
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             row = db.execute("SELECT payload FROM state").fetchone()
+            trades = db.execute("SELECT ts,rule,reason,before,after,price FROM trades ORDER BY rowid DESC LIMIT ?",
+                                (last,)).fetchall()
     except sqlite3.Error:
         return ["Prova V11: diario non leggibile"]
     if not row:
@@ -155,4 +159,9 @@ def lines(directory):
         stop = f"{a['stop']:.0f}" if a["stop"] is not None else "-"
         out.append(f"{rule.upper()}: {a['equity']:.2f} USD ({a['equity'] / state['capital'] - 1:+.2%}) "
                    f"DD max {a['worst']:.2%} | {a['lots'] * STEPS[ASSET]:+.4f} BTC, stop {stop}, uscite {a['exits']}")
+    if trades:
+        out.append("Ultime operazioni simulate:")
+    for ts, rule, reason, before, after, price in trades:
+        out.append(f"{time.strftime('%d/%m %H:%M', time.gmtime(ts))} UTC {rule.upper()} {REASONS[reason]}: "
+                   f"{before * STEPS[ASSET]:+.4f} → {after * STEPS[ASSET]:+.4f} BTC @ {price:.0f}")
     return out
