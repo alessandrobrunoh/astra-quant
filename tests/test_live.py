@@ -75,7 +75,8 @@ class Supervised(unittest.TestCase):
         with self.assertRaisesRegex(broker.Blocked, "worker error"):
             live.verified_sample(path, now)
 
-    def test_below_step(self):
+    def test_one_step_beyond_budget_is_never_opened(self):
+        self.actual.update(equity=live.number(2), margin=live.number(2))
         with self.assertRaisesRegex(broker.Blocked, "step"):
             live.plan("ETH", self.sample, self.actual, self.books)
 
@@ -91,8 +92,15 @@ class Supervised(unittest.TestCase):
             return live.number(live.plan(asset, self.sample, self.actual, self.books)["after"])
         self.assertEqual(size("ETH", -.045), live.number("-.001"))  # 0.79 lots
         self.assertEqual(size("ETH", .045), live.number(".001"))
+        self.assertEqual(size("BTC", -.045), live.number("-.0001"))  # 0.25 lots: minimum one
+        self.assertEqual(size("BTC", .045), live.number(".0001"))
+        self.actual["sizes"]["BTC"] = live.number(".0001")
         with self.assertRaisesRegex(broker.Blocked, "step"):
-            size("BTC", -.045)  # 0.25 lots
+            size("BTC", .045)  # already holding the minimum
+        self.assertEqual(size("BTC", -.045), 0)  # a reversal still flattens first
+        self.actual["sizes"]["BTC"] = live.number(0)
+        with self.assertRaisesRegex(broker.Blocked, "step"):
+            size("BTC", 0)
         # 17.57 lots would round to 18 and exceed half the equity: keep 17.
         self.assertEqual(size("ETH", 1), live.number(".017"))
 

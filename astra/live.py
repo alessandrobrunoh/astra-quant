@@ -222,6 +222,10 @@ def plan(asset, sample, actual, books):
     delta = int(lots.quantize(Decimal(1), ROUND_HALF_UP)) * step
     if abs(held + delta) * number(book["ask"]) > budget:
         delta = int(lots) * step
+    # Operator's choice: always hold at least one step in the signal's direction,
+    # even when Dynamic asks for less than half of one.
+    if target and held + delta == 0 and step * number(book["ask"]) <= budget:
+        delta = step.copy_sign(target) - held
     if held * delta < 0:
         # A reversal must first flatten. Never open the opposite side in the same decision.
         delta = max(-abs(held), min(abs(held), delta))
