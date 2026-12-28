@@ -8,10 +8,12 @@ import json
 from functools import lru_cache
 import os
 from pathlib import Path
+import threading
 import time
 from urllib.parse import urlencode
 
 KEYS = ("KRAKEN_FUTURES_API_KEY", "KRAKEN_FUTURES_API_SECRET")
+LOCK = threading.Lock()
 
 
 class Blocked(RuntimeError):
@@ -35,10 +37,16 @@ def credentials():
 
 
 def futures(endpoint, **fields):
+    # The Telegram thread shares this key: keep nonces in arrival order.
+    with LOCK:
+        return request(endpoint, fields)
+
+
+def request(endpoint, fields):
     """Sign the exact form bytes sent. Never follow redirects or retry a mutation."""
     if endpoint in {"accounts", "openpositions", "openorders", "fills"} and not fields:
         method = "GET"
-    elif endpoint in {"sendorder", "cancelallordersafter"} and fields:
+    elif endpoint in {"sendorder", "cancelorder"} and fields:
         method = "POST"
     else:
         raise Blocked("Unsupported Futures request")

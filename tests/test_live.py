@@ -115,38 +115,37 @@ class Supervised(unittest.TestCase):
             live.reconcile(self.db, self.actual)
 
     @patch("astra.live.time.time", return_value=800001)
-    def test_no_order_without_timer(self, _):
-        self.send.side_effect = [{}]
-        with self.assertRaisesRegex(broker.Blocked, "timer"):
-            live.submit(self.db, self.directory, 800000, self.plan)
-        self.send.assert_called_once_with("cancelallordersafter", timeout=60)
+    def test_stale_quote_sends_nothing_and_locks_nothing(self, _):
+        with self.assertRaisesRegex(broker.Blocked, "stale"):
+            live.submit(self.db, self.directory, 799900, self.plan)
+        self.send.assert_not_called()
+        live.reconcile(self.db, self.actual)
 
     @patch("astra.live.time.time", return_value=800001)
     def test_confirmed_fill_is_not_repeatable(self, _):
-        self.send.side_effect = [{"status": {"triggerTime": "armed"}}, {"sendStatus": {"status": "executed", "order_id": "id"}}]
+        self.send.side_effect = [{"sendStatus": {"status": "executed", "order_id": "id"}}]
         self.actual["sizes"]["BTC"] = live.number("-.0001")
         with patch("astra.live.account", return_value=self.actual):
             live.submit(self.db, self.directory, 800000, self.plan)
             with self.assertRaisesRegex(broker.Blocked, "Already submitted"):
                 live.plan_for_day(self.db, 800001, "BTC", self.sample, self.actual, self.books)
-        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_count, 1)
 
     @patch("astra.live.time.time", return_value=800001)
     def test_unknown_submission_blocks_retry(self, _):
-        self.send.side_effect = [{"status": {"triggerTime": "armed"}}, TimeoutError()]
+        self.send.side_effect = [TimeoutError()]
         with self.assertRaises(TimeoutError):
             live.submit(self.db, self.directory, 800000, self.plan)
         with self.assertRaisesRegex(broker.Blocked, "Unresolved"):
             live.reconcile(self.db, self.actual)
-        self.assertEqual(self.send.call_count, 2)
-        self.assertEqual(self.send.call_args_list[0].args[0], "cancelallordersafter")
+        self.assertEqual(self.send.call_count, 1)
         self.assertEqual(self.send.call_args.args, ("sendorder",))
         self.assertTrue(self.send.call_args.kwargs["cliOrdId"])
         self.assertEqual(self.send.call_args.kwargs["orderType"], "fok")
 
     @patch("astra.live.time.time", return_value=800001)
     def test_recover_requires_fill_and_position(self, _):
-        self.send.side_effect = [{"status": {"triggerTime": "armed"}}, {"sendStatus": {"status": "placed", "order_id": "id"}}]
+        self.send.side_effect = [{"sendStatus": {"status": "placed", "order_id": "id"}}]
         with patch("astra.live.account", return_value=self.actual), self.assertRaises(broker.Blocked):
             live.submit(self.db, self.directory, 800000, self.plan)
         self.send.side_effect = None
@@ -179,8 +178,6 @@ class Unattended(unittest.TestCase):
     def test_orders_once_per_day_and_never_twice(self, _, __):
         sent = []
         def broker_call(endpoint, **fields):
-            if endpoint == "cancelallordersafter":
-                return {"status": {"triggerTime": "armed"}}
             sent.append(fields)
             asset = {"PF_XBTUSD": "BTC", "PF_ETHUSD": "ETH"}[fields["symbol"]]
             self.actual["sizes"][asset] = -live.number(fields["size"])
@@ -199,6 +196,124 @@ class Unattended(unittest.TestCase):
 
     def send_count(self):
         return self.db.execute("SELECT count(*) FROM intents WHERE status='filled'").fetchone()[0]
+
+
+class Exchange:
+    """Just enough of Kraken's private API to exercise resting stops."""
+
+    def __init__(self):
+        self.position, self.entry, self.orders, self.fills, self.calls = 0, 1533.6, [], [], []
+
+    def __call__(self, endpoint, **f):
+        self.calls.append(endpoint)
+        if endpoint == "accounts":
+            return {"accounts": {"flex": dict(availableMargin=52.5, marginEquity=52.7, maintenanceMargin=.1)}}
+        if endpoint == "openpositions":
+            return {"openPositions": [dict(symbol="PF_ETHUSD", side="long" if self.position > 0 else "short",
+                                           size=abs(self.position), price=self.entry)] if self.position else []}
+        if endpoint == "openorders":
+            return {"openOrders": list(self.orders)}
+        if endpoint == "fills":
+            return {"fills": self.fills}
+        if endpoint == "cancelorder":
+            self.orders = [o for o in self.orders if o["order_id"] != f["order_id"]]
+            return {"cancelStatus": {"status": "cancelled"}}
+        assert (f["orderType"], f["reduceOnly"], f["triggerSignal"]) == ("stp", "true", "mark")
+        self.orders.append(dict(order_id="id-" + f["cliOrdId"], cliOrdId=f["cliOrdId"], symbol=f["symbol"],
+                                side=f["side"], orderType="stop", unfilledSize=float(f["size"]),
+                                stopPrice=float(f["stopPrice"]), reduceOnly=True))
+        return {"sendStatus": {"status": "placed", "order_id": self.orders[-1]["order_id"]}}
+
+    def trigger(self, **ids):
+        stop = self.orders.pop()
+        self.position = 0
+        self.fills = [dict(symbol=stop["symbol"], side=stop["side"], size=stop["unfilledSize"],
+                           price=stop["stopPrice"], fillTime="2999-01-01T00:00:00.000Z",
+                           order_id=ids.get("order_id", stop["order_id"]))]
+
+
+class Stops(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.db = live.journal(self.directory / "live.sqlite")
+        self.addCleanup(self.db.close)
+        self.kraken = Exchange()
+        for target, new in (("broker.futures", self.kraken), ("notify.send", None)):
+            mock = patch("astra.live." + target, **({"side_effect": new} if new else {}))
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def hold(self, size, day=1):
+        self.kraken.position = size
+        with self.db:
+            self.db.execute("INSERT INTO intents VALUES(?,'ETH',?,?,'filled','x')",
+                            (day, f"c{day}", json.dumps({"after": str(size)})))
+
+    def test_short_and_long_get_one_resting_stop(self):
+        self.hold(-.001)
+        live.protect(self.db)
+        live.protect(self.db)
+        self.assertEqual([(o["side"], o["stopPrice"]) for o in self.kraken.orders], [("buy", 1840.3)])
+        live.reconcile(self.db, live.account())  # our stop is not a foreign order
+        self.assertEqual(live.wanted_stop("BTC", live.number(".0002"), live.number(48555)),
+                         ("sell", live.number(".0002"), live.number(38844)))
+
+    def test_replaced_before_cancel_and_removed_when_flat(self):
+        self.hold(-.001)
+        live.protect(self.db)
+        self.hold(-.002, day=2)
+        self.kraken.calls.clear()
+        live.protect(self.db)
+        self.assertLess(self.kraken.calls.index("sendorder"), self.kraken.calls.index("cancelorder"))
+        self.assertEqual([o["unfilledSize"] for o in self.kraken.orders], [.002])
+        self.hold(0, day=3)
+        live.protect(self.db)
+        self.assertEqual(self.kraken.orders, [])
+
+    def test_trigger_while_offline_is_journaled_and_blocks_reentry_today(self):
+        for ids in ({}, {"order_id": "new-id"}):  # same or new exchange ID
+            with self.subTest(ids=ids):
+                self.db.executescript("DELETE FROM intents; DELETE FROM stops")
+                self.hold(-.001)
+                live.protect(self.db)
+                self.kraken.trigger(**ids)
+                with self.assertRaisesRegex(broker.Blocked, "drift"):
+                    live.reconcile(self.db, live.account())
+                live.protect(self.db)
+                live.reconcile(self.db, live.account())
+                with self.assertRaisesRegex(broker.Blocked, "Stopped out"):
+                    live.plan_for_day(self.db, int(time.time()), "ETH", None, None, None)
+                self.hold(-.002, day=2)  # a later entry starts from its own size
+                live.reconcile(self.db, live.account())
+
+    def test_manual_close_is_not_mistaken_for_a_stop(self):
+        self.hold(-.001)
+        live.protect(self.db)
+        self.kraken.trigger(order_id="manual")
+        self.kraken.fills[0]["price"] = 1540
+        live.protect(self.db)
+        with self.assertRaisesRegex(broker.Blocked, "drift"):
+            live.reconcile(self.db, live.account())
+
+    def test_externally_cancelled_stop_is_restored(self):
+        self.hold(-.001)
+        live.protect(self.db)
+        self.kraken.orders.clear()
+        live.protect(self.db)
+        self.assertEqual(len(self.kraken.orders), 1)
+
+    def test_stops_run_while_paused_or_failing(self):
+        self.hold(-.001)
+        (self.directory / "PAUSE").touch()
+        live.cycle(self.db, self.directory)
+        self.assertEqual(len(self.kraken.orders), 1)
+
+    def test_foreign_orders_still_block(self):
+        self.kraken.orders = [dict(order_id="x", symbol="PF_ETHUSD", reduceOnly=True)]
+        with self.assertRaisesRegex(broker.Blocked, "Open orders"):
+            live.reconcile(self.db, live.account())
 
 
 class Telegram(unittest.TestCase):

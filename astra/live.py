@@ -17,6 +17,12 @@ import uuid
 from . import ASSETS, STEPS, broker, market, notify, telegram
 from .broker import Blocked
 
+# Emergency stop resting on Kraken, as a distance from the average entry price.
+STOP = Decimal("0.20")
+STOP_PREFIX = "astra-stop-"
+TICKS = {"BTC": Decimal("1"), "ETH": Decimal("0.1")}
+QUIET = ("No executable change at the contract step", "Already submitted today", "Stopped out today")
+
 
 def number(value):
     n = Decimal(str(value))
@@ -33,6 +39,9 @@ def account():
     if not isinstance(orders, list) or not isinstance(positions, list):
         raise Blocked("Missing positions or order data")
     sizes = dict.fromkeys(ASSETS, Decimal(0))
+    entry = {}
+    stops = [o for o in orders if str(o.get("cliOrdId", "")).startswith(STOP_PREFIX)
+             and o.get("reduceOnly") is True and o["symbol"] in market.SYMBOL.values()]
     seen = set()
     for pos in positions:
         asset = next((a for a in ASSETS if market.SYMBOL[a] == pos["symbol"]), None)
@@ -40,8 +49,11 @@ def account():
             raise Blocked("Unmanaged or ambiguous position; use a dedicated account")
         seen.add(asset)
         sizes[asset] = number(pos["size"]).copy_abs() * (1 if pos["side"] == "long" else -1)
+        entry[asset] = number(pos["price"])
+    # "orders" counts only orders that are not our own protective stops.
     return dict(margin=number(flex["availableMargin"]), equity=number(flex["marginEquity"]),
-                maintenance=number(flex["maintenanceMargin"]), orders=len(orders), sizes=sizes)
+                maintenance=number(flex["maintenanceMargin"]), orders=len(orders)-len(stops),
+                sizes=sizes, entry=entry, stops=stops)
 
 
 def journal(path):
@@ -50,21 +62,128 @@ def journal(path):
     db.executescript("""CREATE TABLE IF NOT EXISTS intents(
         day INTEGER, asset TEXT, client TEXT UNIQUE, plan TEXT, status TEXT,
         exchange_id TEXT, PRIMARY KEY(day,asset));
-        CREATE TABLE IF NOT EXISTS events(ts INTEGER PRIMARY KEY, kind TEXT, message TEXT)""")
+        CREATE TABLE IF NOT EXISTS events(ts INTEGER PRIMARY KEY, kind TEXT, message TEXT);
+        CREATE TABLE IF NOT EXISTS stops(
+        client TEXT PRIMARY KEY, asset TEXT, side TEXT, size TEXT, price TEXT, created TEXT,
+        exchange_id TEXT, status TEXT, day INTEGER, intent TEXT, filled TEXT)""")
     return db
+
+
+def expected_sizes(db):
+    """Last filled intent per asset, plus any stop execution that followed it."""
+    sizes, last = dict.fromkeys(ASSETS, Decimal(0)), dict.fromkeys(ASSETS, "")
+    for asset, client, plan in db.execute(
+            "SELECT asset,client,plan FROM intents WHERE status='filled' ORDER BY day"):
+        sizes[asset], last[asset] = number(json.loads(plan)["after"]), client
+    for asset, intent, filled in db.execute("SELECT asset,intent,filled FROM stops WHERE status='triggered'"):
+        if intent == last[asset]:
+            sizes[asset] += number(filled)
+    return sizes, last
 
 
 def reconcile(db, actual):
     if actual["orders"]:
         raise Blocked("Open orders on account; inspect Kraken before continuing")
-    expected = dict.fromkeys(ASSETS, Decimal(0))
-    for asset, client, plan, status in db.execute(
-            "SELECT asset,client,plan,status FROM intents ORDER BY day"):
-        if status != "filled":
-            raise Blocked(f"Unresolved intent {client}; inspect fills, never resubmit blindly")
-        expected[asset] = number(json.loads(plan)["after"])
-    if expected != actual["sizes"]:
+    row = db.execute("SELECT client FROM intents WHERE status!='filled'").fetchone()
+    if row:
+        raise Blocked(f"Unresolved intent {row[0]}; inspect fills, never resubmit blindly")
+    if expected_sizes(db)[0] != actual["sizes"]:
         raise Blocked("Position drift versus local journal; no automatic correction")
+
+
+def settle_stops(db, actual):
+    """Journal our stops that left the book: executed, or simply gone."""
+    resting = {o["cliOrdId"] for o in actual["stops"]}
+    with db:
+        # The book can lag: a stop seen again is still ours to track.
+        db.executemany("UPDATE stops SET status='open' WHERE client=? AND status='gone'",
+                       [(client,) for client in resting])
+    missing = [r for r in db.execute(
+        "SELECT client,asset,side,size,price,created,exchange_id FROM stops WHERE status='open'").fetchall()
+        if r[0] not in resting]
+    if not missing:
+        return
+    fills = broker.futures("fills")["fills"]
+    for client, asset, side, size, price, created, exchange_id in missing:
+        expected, last = expected_sizes(db)
+        level, sign = number(price), 1 if side == "buy" else -1
+        # Kraken does not document whether a triggered stop keeps its IDs, so also
+        # accept later fills on the same side at the stop price or beyond.
+        mine = [f for f in fills if f["symbol"] == market.SYMBOL[asset] and f["side"] == side
+                and (f.get("cliOrdId") == client or (exchange_id and f["order_id"] == exchange_id)
+                     or (f["fillTime"] >= created
+                         and (number(f["price"]) - level) * sign >= -level * Decimal(".01")))]
+        filled = sum((number(f["size"]) for f in mine), Decimal(0)) * sign
+        if filled and expected[asset] + filled == actual["sizes"][asset]:
+            with db:
+                db.execute("UPDATE stops SET status='triggered',day=?,intent=?,filled=? WHERE client=?",
+                           (int(time.time()) // market.DAY, last[asset], str(filled), client))
+            event(db, "stop", f"{asset} stop eseguito: {side} {abs(filled)} @ {mine[0]['price']}")
+            notify.send(f"STOP LOSS ESEGUITO {asset}\n{side} {abs(filled)} @ {mine[0]['price']}\n"
+                        "Nessun nuovo ordine su questo asset fino a domani (UTC).")
+        elif expected[asset] == actual["sizes"][asset]:
+            with db:
+                db.execute("UPDATE stops SET status='gone' WHERE client=?", (client,))
+
+
+def wanted_stop(asset, held, entry):
+    """Closing side, full size and trigger price for the current position."""
+    price = entry * (1 - STOP if held > 0 else 1 + STOP)
+    price = (price / TICKS[asset]).quantize(Decimal(1), ROUND_HALF_UP) * TICKS[asset]
+    return "sell" if held > 0 else "buy", abs(held), price
+
+
+def protects(order, asset, side, size, price):
+    # Kraken's average entry can move slightly: only replace a stop that is 1% off.
+    return (order["symbol"] == market.SYMBOL[asset] and order["side"] == side
+            and order["orderType"] in ("stop", "stp") and number(order["unfilledSize"]) == size
+            and abs(number(order["stopPrice"]) - price) <= price * Decimal(".01"))
+
+
+def protect(db):
+    """Keep exactly one reduce-only stop on Kraken per open position.
+
+    Independent of signals, pauses and journal drift. The replacement is placed
+    before the old stop is cancelled; reduce-only makes the overlap harmless.
+    """
+    actual = account()
+    settle_stops(db, actual)
+    for asset in ASSETS:
+        held = actual["sizes"][asset]
+        stops = [o for o in actual["stops"] if o["symbol"] == market.SYMBOL[asset]]
+        keep = None
+        if held:
+            want = wanted_stop(asset, held, actual["entry"][asset])
+            keep = next((o["cliOrdId"] for o in stops if protects(o, asset, *want)), None)
+            if not keep:
+                keep = place_stop(db, asset, *want)
+        for order in stops:
+            if order["cliOrdId"] != keep:
+                status = broker.futures("cancelorder", order_id=order["order_id"])["cancelStatus"]["status"]
+                if status == "cancelled":
+                    with db:
+                        db.execute("UPDATE stops SET status='cancelled' WHERE client=?", (order["cliOrdId"],))
+
+
+def place_stop(db, asset, side, size, price):
+    client = f"{STOP_PREFIX}{asset}-{time.time_ns()}"
+    # An ambiguous reply is safe: the next cycle finds the stop on the book or adds one.
+    with db:
+        db.execute("INSERT INTO stops VALUES(?,?,?,?,?,?,NULL,'open',NULL,NULL,NULL)",
+                   (client, asset, side, str(size), str(price),
+                    time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())))
+    # No limitPrice: market on trigger, so a gap cannot leave the stop unfilled.
+    reply = broker.futures("sendorder", orderType="stp", symbol=market.SYMBOL[asset], side=side,
+                           size=str(size), stopPrice=str(price), triggerSignal="mark",
+                           reduceOnly="true", cliOrdId=client)["sendStatus"]
+    with db:
+        db.execute("UPDATE stops SET exchange_id=? WHERE client=?", (reply.get("order_id"), client))
+    if reply.get("status") != "placed" or not any(o["cliOrdId"] == client for o in account()["stops"]):
+        raise Blocked(f"{asset} stop not confirmed ({reply.get('status')}); position may be unprotected")
+    logging.warning("%s: STOP %s %s @ %s", asset, side, size, price)
+    event(db, "stop", f"{asset} stop attivo: {side} {size} @ {price}")
+    notify.send(f"STOP LOSS ATTIVO su Kraken\n{asset} {side} {size} @ {price}")
+    return client
 
 
 def verified_sample(path, now):
@@ -140,6 +259,9 @@ def plan_for_day(db, ts, asset, sample, actual, books):
     if db.execute("SELECT 1 FROM intents WHERE day=? AND asset=?",
                   (ts // market.DAY, asset)).fetchone():
         raise Blocked("Already submitted today")
+    if db.execute("SELECT 1 FROM stops WHERE status='triggered' AND day=? AND asset=?",
+                  (ts // market.DAY, asset)).fetchone():
+        raise Blocked("Stopped out today")
     return plan(asset, sample, actual, books)
 
 
@@ -160,9 +282,11 @@ def report(db, directory, actual, command):
                 "/help  questo elenco")
     if command == "/status":
         p = ", ".join(f"{s} {a:+}" for s, a in actual["sizes"].items())
+        stops = ", ".join(f"{o['symbol']} {o['side']} {o['unfilledSize']} @ {o['stopPrice']}"
+                          for o in actual.get("stops", [])) or "nessuno"
         return (f"*Conto Kraken Futures*\nMargine libero: {actual['margin']:.2f} USD\n"
                 f"Patrimonio: {actual['equity']:.2f} USD\nManutenzione: {actual['maintenance']:.2f} USD\n"
-                f"Ordini aperti: {actual['orders']}\nPosizioni: {p}\n"
+                f"Ordini aperti: {actual['orders']}\nPosizioni: {p}\nStop loss: {stops}\n"
                 f"Stato: {'IN PAUSA' if paused(directory) else 'ATTIVO'}")
     if command == "/segnali":
         ts, sample, _, books = snapshot_for_review(db, directory)
@@ -179,7 +303,7 @@ def report(db, directory, actual, command):
         rows = db.execute("SELECT day,asset,plan,status,client FROM intents ORDER BY day DESC,asset LIMIT 10").fetchall()
         if not rows:
             return "Nessun ordine reale inviato da Astra finora."
-        return "\n".join(f"{time.strftime('%d/%m/%Y', time.gmtime(day))} UTC {a} {json.loads(pl)['side']} "
+        return "\n".join(f"{time.strftime('%d/%m/%Y', time.gmtime(day * market.DAY))} UTC {a} {json.loads(pl)['side']} "
                          f"{json.loads(pl)['size']} @ {json.loads(pl)['limit']} → pos {json.loads(pl)['after']} [{st}]"
                          for day, a, pl, st, _ in rows)
     if command == "/errori":
@@ -232,16 +356,14 @@ def submit(db, directory, ts, order):
                   size=order["size"], limitPrice=order["limit"], cliOrdId=client)
     if order["reduce_only"]:
         fields["reduceOnly"] = "true"
-    # Commit before the first exchange mutation. Any ambiguous outcome locks further activity.
+    now = int(time.time())
+    if paused(directory) or not 0 <= now-ts <= 10 or now // market.DAY != day:
+        raise Blocked("Paused or stale before submission; no order sent")
+    # Commit before the exchange mutation. Any ambiguous outcome locks further activity.
+    # No cancel-after timer: a FOK never rests, and the timer would cancel our stops.
     with db:
         db.execute("INSERT INTO intents VALUES(?,?,?,?,?,NULL)",
                    (day, asset, client, json.dumps(order), "pending"))
-    timer = broker.futures("cancelallordersafter", timeout=60)
-    if not timer.get("status", {}).get("triggerTime"):
-        raise Blocked("Cancellation timer not acknowledged; no order sent")
-    now = int(time.time())
-    if paused(directory) or not 0 <= now-ts <= 10 or now // market.DAY != day:
-        raise Blocked("Paused or stale before submission; inspect pending journal")
     response = broker.futures("sendorder", **fields)["sendStatus"]
     with db:
         db.execute("UPDATE intents SET exchange_id=? WHERE client=?", (response.get("order_id"), client))
@@ -275,7 +397,7 @@ def tick(db, directory):
             order = plan_for_day(db, ts, asset, sample, actual, books)
         except Blocked as exc:
             logging.info("%s: no order (%s)", asset, exc)
-            if str(exc) != "No executable change at the contract step" and str(exc) != "Already submitted today":
+            if str(exc) not in QUIET:
                 event(db, "skip", f"{asset}: {exc}")
                 notify.send(f"_{asset} saltato_\n{exc}")
             continue
@@ -286,6 +408,19 @@ def tick(db, directory):
                     f"({order['reduce_only'] and 'riduzione' or 'apertura'})\n"
                     f"Posizione: {order['before']} → {order['after']}\n"
                     f"Margine libero: {account()['margin']:.2f} USD")
+
+
+def cycle(db, directory):
+    # Stops run first and last, even when signals are stale, trading is paused or an order fails.
+    for step in (lambda: protect(db), lambda: tick(db, directory), lambda: protect(db)):
+        try:
+            step()
+        except (Blocked, OSError, sqlite3.Error, KeyError, TypeError,
+                ArithmeticError, ValueError) as exc:
+            reason = exc if isinstance(exc, Blocked) else type(exc).__name__
+            logging.exception("Live step failed: %s", exc)
+            event(db, "error", reason)
+            notify.send(f"_ATTENZIONE_ ciclo live con errori\n{reason}")
 
 
 def main():
@@ -306,7 +441,9 @@ def main():
         if args.command == "recover":
             recover(db, actual)
             return
-        reconcile(db, actual)
+        # The daemon reconciles inside each cycle, after journaling stops hit while it was down.
+        if args.command != "run":
+            reconcile(db, actual)
         if args.command == "status":
             return
         if args.command == "run":
@@ -314,13 +451,7 @@ def main():
             notify.send(f"{notify.NAME} avviato in _LIVE_ automatico\nMargine: {actual['margin']:.2f} USD\nScrivi /help per i comandi.")
             telegram.start(lambda c: report(db, directory, account(), c))
             while True:
-                try:
-                    tick(db, directory)
-                except (Blocked, OSError, sqlite3.Error, KeyError, TypeError,
-                        ArithmeticError, ValueError) as exc:
-                    logging.exception("Live cycle skipped: %s", exc)
-                    event(db, "error", exc if isinstance(exc, Blocked) else type(exc).__name__)
-                    notify.send(f"_ATTENZIONE_ ciclo live saltato\n{exc if isinstance(exc, Blocked) else type(exc).__name__}")
+                cycle(db, directory)
                 time.sleep(120)
         if args.command == "check":
             ts, sample, actual, books = snapshot_for_review(db, directory)
@@ -336,14 +467,17 @@ def main():
             raise Blocked("Interactive terminal and --asset required")
         ts, order = prepare(db, directory, args.asset)
         print("REAL FUTURES · FOK", json.dumps(order, indent=2))
-        print("Account-wide cancel-after 60s. This does not close positions or cap losses.")
+        print(f"A reduce-only stop {STOP:.0%} from entry follows. It does not guarantee the exit price.")
         prompt = f"CONFIRM {order['side']} {order['size']} {order['symbol']} {order['limit']}"
         if input(f"Type {prompt} to approve both actions: ") != prompt:
             raise Blocked("Not confirmed")
         fresh, updated = prepare(db, directory, args.asset)
         if updated != order or not 0 <= fresh-ts <= 60 or fresh // market.DAY != ts // market.DAY:
             raise Blocked("Changed or expired proposal; review again")
-        submit(db, directory, fresh, updated)
+        try:
+            submit(db, directory, fresh, updated)
+        finally:
+            protect(db)
 
 
 if __name__ == "__main__":
