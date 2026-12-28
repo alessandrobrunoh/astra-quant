@@ -1,15 +1,13 @@
 import base64
 import io
 import json
-from pathlib import Path
-import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from astra import broker, live
-from astra.service import connect
+from astra import broker, live, store
+from database import connect, schema
 
 
 class Rest(unittest.TestCase):
@@ -43,11 +41,7 @@ class Rest(unittest.TestCase):
 
 class Supervised(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
-        self.db = live.journal(self.directory / "live.sqlite")
-        self.addCleanup(self.db.close)
+        self.db = connect(self)
         self.actual = dict(sizes={"BTC": 0, "ETH": 0}, orders=0,
                            equity=live.number("5.5"), margin=live.number("5.5"), maintenance=0)
         self.sample = dict(ts=800000, paused=False, version="dynamic-1", fx=1,
@@ -62,19 +56,15 @@ class Supervised(unittest.TestCase):
         self.addCleanup(mock.stop)
 
     def test_single_current_sample_is_enough(self):
-        path = self.directory / "paper.sqlite"
-        db = connect(path)
-        self.addCleanup(db.close)
+        db = self.db
         now = self.sample["ts"]
-        with db:
-            db.execute("INSERT INTO samples VALUES(?,?)", (now, json.dumps(self.sample)))
-        self.assertEqual(live.verified_sample(path, now), self.sample)
+        db.execute("INSERT INTO samples VALUES(%s,%s)", (now, json.dumps(self.sample)))
+        self.assertEqual(live.verified_sample(db, now), self.sample)
         with self.assertRaises(broker.Blocked):
-            live.verified_sample(path, now+301)
-        with db:
-            db.execute("INSERT INTO errors VALUES(?,?)", (now, "failed"))
+            live.verified_sample(db, now+301)
+        db.execute("INSERT INTO errors(ts,message) VALUES(%s,%s)", (now, "failed"))
         with self.assertRaisesRegex(broker.Blocked, "worker error"):
-            live.verified_sample(path, now)
+            live.verified_sample(db, now)
 
     def test_one_step_beyond_budget_is_never_opened(self):
         self.actual.update(equity=live.number(1), margin=live.number(1))
@@ -127,7 +117,7 @@ class Supervised(unittest.TestCase):
     @patch("astra.live.time.time", return_value=800001)
     def test_stale_quote_sends_nothing_and_locks_nothing(self, _):
         with self.assertRaisesRegex(broker.Blocked, "stale"):
-            live.submit(self.db, self.directory, 799900, self.plan)
+            live.submit(self.db, 799900, self.plan)
         self.send.assert_not_called()
         live.reconcile(self.db, self.actual)
 
@@ -136,7 +126,7 @@ class Supervised(unittest.TestCase):
         self.send.side_effect = [{"sendStatus": {"status": "executed", "order_id": "id"}}]
         self.actual["sizes"]["BTC"] = live.number("-.0001")
         with patch("astra.live.account", return_value=self.actual):
-            live.submit(self.db, self.directory, 800000, self.plan)
+            live.submit(self.db, 800000, self.plan)
             with self.assertRaisesRegex(broker.Blocked, "Already submitted"):
                 live.plan_for_day(self.db, 800001, "BTC", self.sample, self.actual, self.books)
         self.assertEqual(self.send.call_count, 1)
@@ -145,7 +135,7 @@ class Supervised(unittest.TestCase):
     def test_unknown_submission_blocks_retry(self, _):
         self.send.side_effect = [TimeoutError()]
         with self.assertRaises(TimeoutError):
-            live.submit(self.db, self.directory, 800000, self.plan)
+            live.submit(self.db, 800000, self.plan)
         with self.assertRaisesRegex(broker.Blocked, "Unresolved"):
             live.reconcile(self.db, self.actual)
         self.assertEqual(self.send.call_count, 1)
@@ -157,7 +147,7 @@ class Supervised(unittest.TestCase):
     def test_recover_requires_fill_and_position(self, _):
         self.send.side_effect = [{"sendStatus": {"status": "placed", "order_id": "id"}}]
         with patch("astra.live.account", return_value=self.actual), self.assertRaises(broker.Blocked):
-            live.submit(self.db, self.directory, 800000, self.plan)
+            live.submit(self.db, 800000, self.plan)
         self.send.side_effect = None
         self.send.return_value = {"fills": [dict(order_id="id", symbol="PF_XBTUSD", side="sell", size=.0001)]}
         with self.assertRaises(broker.Blocked):
@@ -169,11 +159,7 @@ class Supervised(unittest.TestCase):
 
 class Unattended(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
-        self.db = live.journal(self.directory / "live.sqlite")
-        self.addCleanup(self.db.close)
+        self.db = connect(self)
         self.actual = dict(sizes={"BTC": live.number(0), "ETH": live.number(0)}, orders=0,
                            equity=live.number("52.7"), margin=live.number("52.7"), maintenance=live.number(0))
         self.sample = dict(ts=800000, paused=False, version="dynamic-1", fx=1,
@@ -198,8 +184,8 @@ class Unattended(unittest.TestCase):
              patch("astra.live.account", return_value=self.actual), \
              patch("astra.live.notify.send") as notified, \
              patch("astra.live.broker.futures", side_effect=broker_call):
-            live.tick(self.db, self.directory)
-            live.tick(self.db, self.directory)
+            live.tick(self.db)
+            live.tick(self.db)
         self.assertEqual([s["symbol"] for s in sent], ["PF_XBTUSD"])
         self.assertEqual(sent[0]["size"], "0.0010")  # 90% of the whole equity, not half
         self.assertEqual(self.send_count(), 1)
@@ -250,13 +236,7 @@ class Exchange:
 
 class Exits(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
-        self.db = live.journal(self.directory / "live.sqlite")
-        self.addCleanup(self.db.close)
-        self.paper = connect(self.directory / "paper.sqlite")
-        self.addCleanup(self.paper.close)
+        self.db = connect(self)
         self.kraken = Exchange()
         for target, new in (("broker.futures", self.kraken), ("notify.send", None)):
             mock = patch("astra.live." + target, **({"side_effect": new} if new else {}))
@@ -265,20 +245,20 @@ class Exits(unittest.TestCase):
         self.volatility(.02)
 
     def volatility(self, sigma):
-        with self.paper:
-            self.paper.execute("DELETE FROM samples")
-            self.paper.execute("INSERT INTO samples VALUES(1,?)",
+        with self.db.transaction():
+            self.db.execute("DELETE FROM samples")
+            self.db.execute("INSERT INTO samples VALUES(1,%s)",
                                (json.dumps({"signals": {"BTC": {"sigma": sigma}}}),))
 
     def hold(self, size, day=1, asset="BTC"):
         if asset == "BTC":
             self.kraken.position = size
-        with self.db:
-            self.db.execute("INSERT INTO intents VALUES(?,?,?,?,'filled','x')",
+        with self.db.transaction():
+            self.db.execute("INSERT INTO intents VALUES(%s,%s,%s,%s,'filled','x')",
                             (day, asset, f"{asset}{day}", json.dumps({"after": str(size)})))
 
     def protect(self):
-        live.protect(self.db, self.directory)
+        live.protect(self.db)
 
     def resting(self):
         return {o["orderType"]: (o["side"], o["unfilledSize"], o["stopPrice"]) for o in self.kraken.orders}
@@ -340,7 +320,7 @@ class Exits(unittest.TestCase):
         for kind in ("stop", "take_profit"):
             for ids in ({}, {"order_id": "new-id"}):  # same or new exchange ID
                 with self.subTest(kind=kind, ids=ids):
-                    self.db.executescript("DELETE FROM intents; DELETE FROM stops")
+                    self.db.execute("DELETE FROM intents; DELETE FROM stops")
                     self.hold(-.0001)
                     self.protect()
                     self.kraken.trigger(kind, **ids)
@@ -370,7 +350,7 @@ class Exits(unittest.TestCase):
     def test_retired_asset_is_ignored(self):
         self.hold(-.0001)
         self.hold(-.001, asset="ETH")  # journaled earlier, since closed by hand
-        with self.db:
+        with self.db.transaction():
             self.db.execute("INSERT INTO stops VALUES('astra-stop-ETH-1','ETH','buy','0.001','1840.3',"
                             "'2026','id','open',NULL,NULL,NULL)")
         self.protect()
@@ -389,9 +369,56 @@ class Exits(unittest.TestCase):
 
     def test_exits_run_while_paused_or_failing(self):
         self.hold(-.0001)
-        (self.directory / "PAUSE").touch()
-        live.cycle(self.db, self.directory)
+        store.pause(self.db, "live", True)
+        live.cycle(self.db)
         self.assertEqual(len(self.kraken.orders), 2)
+
+    def fresh_journal(self):
+        self.db.execute("DELETE FROM intents; DELETE FROM stops")
+        live.adopt(self.db, live.account())
+
+    def fill(self, client, at="2026-12-28T15:01:32.894Z", side="sell"):
+        return dict(symbol="PF_XBTUSD", side=side, size=.0001, price=48510, fillTime=at,
+                    order_id="id", cliOrdId=client)
+
+    def test_empty_journal_adopts_our_own_position(self):
+        self.hold(-.0001)
+        self.protect()
+        for order in self.kraken.orders:
+            order["receivedTime"] = "2026-12-28T15:14:13.638599541Z"
+        day = 20815
+        self.kraken.fills = [self.fill(live.client_id(day, "BTC"))]
+        # The ID Kraken holds for the first real order.
+        self.assertEqual(live.client_id(day, "BTC"), "c4b1dcdc-5a51-5d27-8b0f-05792cca2e2f")
+        self.fresh_journal()
+        live.reconcile(self.db, live.account())
+        with self.assertRaisesRegex(broker.Blocked, "Already submitted"):
+            live.plan_for_day(self.db, day * 86400, "BTC", None, None, None)
+        self.assertIn("48510", live.report(self.db, {}, "/ordini"))
+        self.kraken.calls.clear()
+        live.adopt(self.db, live.account())  # never touches an existing journal
+        self.assertNotIn("fills", self.kraken.calls)
+        self.protect()
+        self.assertNotIn("sendorder", self.kraken.calls)  # exits recognised, not duplicated
+        self.kraken.trigger()
+        self.protect()
+        live.reconcile(self.db, live.account())  # adopted exits settle like native ones
+
+    def test_adoption_refuses_positions_changed_by_hand(self):
+        self.kraken.position = -.0001
+        ours = self.fill(live.client_id(20815, "BTC"))
+        manual = self.fill(None, "2026-12-28T16:00:00.000Z")
+        for fills in ([], [manual], [manual, ours]):
+            with self.subTest(fills=len(fills)):
+                self.kraken.fills = fills
+                self.fresh_journal()
+                with self.assertRaisesRegex(broker.Blocked, "drift"):
+                    live.reconcile(self.db, live.account())
+        self.kraken.position = 0  # closed since: only the day stays spent
+        self.fresh_journal()
+        live.reconcile(self.db, live.account())
+        with self.assertRaisesRegex(broker.Blocked, "Already submitted"):
+            live.plan_for_day(self.db, 20815 * 86400, "BTC", None, None, None)
 
     def test_foreign_orders_still_block(self):
         self.kraken.orders = [dict(order_id="x", symbol="PF_XBTUSD", reduceOnly=True)]
@@ -417,19 +444,15 @@ class Telegram(unittest.TestCase):
 class Commands(unittest.TestCase):
     def test_report_and_pause(self):
         from astra import telegram
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        directory = Path(tmp.name)
-        db = live.journal(directory / "live.sqlite")
-        self.addCleanup(db.close)
+        db = connect(self)
         actual = dict(sizes={"BTC": live.number(".0001"), "ETH": live.number(0)}, orders=0,
                       equity=live.number("52.7"), margin=live.number("51.7"), maintenance=live.number(".24"))
         with patch("astra.live.paused", return_value=False):
-            self.assertIn("Margine libero: 51.70", live.report(db, directory, actual, "/status"))
-            self.assertIn("BTC +0.0001", live.report(db, directory, actual, "/status"))
-            self.assertIn("/segnali", live.report(db, directory, actual, "/help"))
-            self.assertIn("Nessun ordine", live.report(db, directory, actual, "/ordini"))
-        self.assertIsNone(live.report(db, directory, actual, "/ignota"))
+            self.assertIn("Margine libero: 51.70", live.report(db, actual, "/status"))
+            self.assertIn("BTC +0.0001", live.report(db, actual, "/status"))
+            self.assertIn("/segnali", live.report(db, actual, "/help"))
+            self.assertIn("Nessun ordine", live.report(db, actual, "/ordini"))
+        self.assertIsNone(live.report(db, actual, "/ignota"))
         sent = []
         inbox = [{"update_id": 1, "message": {"chat": {"id": 5}, "text": "/help"}}]
         def fake_api(token, method, **payload):
@@ -446,14 +469,17 @@ class Commands(unittest.TestCase):
         self.assertEqual(sent, [("sendMessage", {"chat_id": 5, "text": "answer"})])
 
 
-class ThreadedJournal(unittest.TestCase):
-    def test_commands_run_from_another_thread(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        db = live.journal(Path(tmp.name) / "live.sqlite")
+class Answers(unittest.TestCase):
+    def test_pause_commands_reach_the_trading_loop(self):
+        dsn = schema(self)
+        db = store.connect(dsn)
         self.addCleanup(db.close)
-        result = []
-        thread = threading.Thread(target=lambda: result.append(live.report(db, Path(tmp.name), {}, "/ordini")))
-        thread.start()
-        thread.join()
-        self.assertIn("Nessun ordine", result[0])
+        real = store.connect
+        with patch("astra.live.store.connect", side_effect=lambda **kw: real(dsn, **kw)), \
+             patch("astra.live.account", return_value={}):
+            live.answer("/pausa")
+            with self.assertRaisesRegex(broker.Blocked, "Paused"):
+                live.snapshot_for_review(db)
+            live.answer("/riprendi")
+            self.assertFalse(live.paused(db))
+            self.assertIn("Nessun ordine", live.answer("/ordini"))

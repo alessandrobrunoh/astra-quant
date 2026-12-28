@@ -3,18 +3,17 @@
 import logging
 
 import argparse
+import calendar
 from contextlib import closing
 from decimal import Decimal, ROUND_HALF_UP
-import fcntl
 import json
-import os
-from pathlib import Path
-import sqlite3
 import sys
 import time
 import uuid
 
-from . import ASSETS, STEPS, broker, market, notify, telegram
+import psycopg
+
+from . import ASSETS, STEPS, broker, market, notify, store, telegram
 from .broker import Blocked
 
 # Assets with real orders; equity is split equally between them. The paper ledgers keep both.
@@ -66,17 +65,48 @@ def account():
                 sizes=sizes, entry=entry, leverage=leverage, stops=stops)
 
 
-def journal(path):
-    # The Telegram poller answers commands from its own thread.
-    db = sqlite3.connect(path, check_same_thread=False)
-    db.executescript("""CREATE TABLE IF NOT EXISTS intents(
-        day INTEGER, asset TEXT, client TEXT UNIQUE, plan TEXT, status TEXT,
-        exchange_id TEXT, PRIMARY KEY(day,asset));
-        CREATE TABLE IF NOT EXISTS events(ts INTEGER PRIMARY KEY, kind TEXT, message TEXT);
-        CREATE TABLE IF NOT EXISTS stops(
-        client TEXT PRIMARY KEY, asset TEXT, side TEXT, size TEXT, price TEXT, created TEXT,
-        exchange_id TEXT, status TEXT, day INTEGER, intent TEXT, filled TEXT)""")
-    return db
+def client_id(day, asset):
+    """Deterministic, so Kraken's own history can prove which orders were ours."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"astra-dynamic:{day}:{asset}"))
+
+
+def adopt(db, actual):
+    """Rebuild an empty journal (new server or lost database) from Kraken's history.
+
+    Only when the last fill carries our own client ID: a position opened or changed
+    by hand stays unknown and keeps blocking as drift.
+    """
+    if (db.execute("SELECT 1 FROM intents LIMIT 1").fetchone()
+            or db.execute("SELECT 1 FROM stops LIMIT 1").fetchone()):
+        return
+    fills = broker.futures("fills")["fills"]
+    adopted = []
+    with db.transaction():
+        for asset in TRADED:
+            history = sorted((f for f in fills if f["symbol"] == market.SYMBOL[asset]), key=lambda f: f["fillTime"])
+            days = {client_id(day, asset): day for day in {
+                calendar.timegm(time.strptime(f["fillTime"][:19], "%Y-%m-%dT%H:%M:%S")) // market.DAY
+                for f in history}}
+            own = [f for f in history if f.get("cliOrdId") in days]
+            held = actual["sizes"][asset]
+            if not own or (held and history[-1] is not own[-1]):
+                continue
+            last = own[-1]
+            size = sum(number(f["size"]) for f in own if f["cliOrdId"] == last["cliOrdId"])
+            plan = dict(asset=asset, symbol=last["symbol"], side=last["side"], size=str(size),
+                        limit=str(last["price"]), after=str(held), adopted=True)
+            db.execute("INSERT INTO intents VALUES(%s,%s,%s,%s,'filled',%s)",
+                       (days[last["cliOrdId"]], asset, last["cliOrdId"], json.dumps(plan), last["order_id"]))
+            for o in actual["stops"]:
+                if o["symbol"] == last["symbol"]:
+                    db.execute("INSERT INTO stops VALUES(%s,%s,%s,%s,%s,%s,%s,'open',NULL,NULL,NULL)",
+                               (o["cliOrdId"], asset, o["side"], str(o["unfilledSize"]), str(o["stopPrice"]),
+                                o["receivedTime"][:19], o["order_id"]))
+            adopted.append(f"{asset} {held:+}")
+    if adopted:
+        message = "Diario ricostruito da Kraken: " + ", ".join(adopted)
+        event(db, "adopt", message)
+        notify.send(message)
 
 
 def expected_sizes(db):
@@ -105,10 +135,10 @@ def reconcile(db, actual):
 def settle_stops(db, actual):
     """Journal our stops that left the book: executed, or simply gone."""
     resting = {o["cliOrdId"] for o in actual["stops"]}
-    with db:
+    with db.transaction():
         # The book can lag: a stop seen again is still ours to track.
-        db.executemany("UPDATE stops SET status='open' WHERE client=? AND status='gone'",
-                       [(client,) for client in resting])
+        db.cursor().executemany("UPDATE stops SET status='open' WHERE client=%s AND status='gone'",
+                                [(client,) for client in resting])
     missing = [r for r in db.execute(
         "SELECT client,asset,side,size,price,created,exchange_id FROM stops WHERE status='open'").fetchall()
         if r[0] not in resting]
@@ -128,27 +158,25 @@ def settle_stops(db, actual):
                          and (number(f["price"]) - level) * beyond >= -level * Decimal(".01")))]
         filled = sum((number(f["size"]) for f in mine), Decimal(0)) * sign
         if filled and expected[asset] + filled == actual["sizes"][asset]:
-            with db:
-                db.execute("UPDATE stops SET status='triggered',day=?,intent=?,filled=? WHERE client=?",
+            with db.transaction():
+                db.execute("UPDATE stops SET status='triggered',day=%s,intent=%s,filled=%s WHERE client=%s",
                            (int(time.time()) // market.DAY, last[asset], str(filled), client))
             label = EXITS[kind][3]
             event(db, "stop", f"{asset} {label} eseguito: {side} {abs(filled)} @ {mine[0]['price']}")
             notify.send(f"{label} ESEGUITO {asset}\n{side} {abs(filled)} @ {mine[0]['price']}\n"
                         "Nessun nuovo ordine su questo asset fino a domani (UTC).")
         elif asset not in TRADED or expected[asset] == actual["sizes"][asset]:
-            with db:
-                db.execute("UPDATE stops SET status='gone' WHERE client=?", (client,))
+            with db.transaction():
+                db.execute("UPDATE stops SET status='gone' WHERE client=%s", (client,))
 
 
-def latest_sigma(directory, asset):
+def latest_sigma(db, asset):
     """Daily volatility from the last paper sample, even if stale; None if unreadable."""
     try:
-        path = (directory / "paper.sqlite").resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(path, uri=True)) as db:
-            row = db.execute("SELECT payload FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
+        row = db.execute("SELECT payload FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
         sigma = number(json.loads(row[0])["signals"][asset]["sigma"])
         return sigma if 0 < sigma < 1 else None
-    except (Blocked, sqlite3.Error, OSError, KeyError, TypeError, ValueError, ArithmeticError):
+    except (Blocked, psycopg.Error, OSError, KeyError, TypeError, ValueError, ArithmeticError):
         return None
 
 
@@ -175,7 +203,7 @@ def protects(order, kind, side, size, price):
             and (price is None or abs(number(order["stopPrice"]) - price) <= price * Decimal(".01")))
 
 
-def protect(db, directory):
+def protect(db):
     """Keep one reduce-only stop loss and one take profit on Kraken per traded position.
 
     Prices follow volatility, so they move when the daily signal does. Independent of
@@ -191,7 +219,7 @@ def protect(db, directory):
             continue
         keep = set()
         if held:
-            sigma = latest_sigma(directory, asset)
+            sigma = latest_sigma(db, asset)
             side, size, prices = wanted_exits(asset, held, actual["entry"][asset], sigma or DEFAULT_SIGMA,
                                               actual["leverage"][asset])
             for kind, price in prices.items():
@@ -202,24 +230,24 @@ def protect(db, directory):
             if order["cliOrdId"] not in keep:
                 status = broker.futures("cancelorder", order_id=order["order_id"])["cancelStatus"]["status"]
                 if status == "cancelled":
-                    with db:
-                        db.execute("UPDATE stops SET status='cancelled' WHERE client=?", (order["cliOrdId"],))
+                    with db.transaction():
+                        db.execute("UPDATE stops SET status='cancelled' WHERE client=%s", (order["cliOrdId"],))
 
 
 def place_exit(db, kind, asset, side, size, price):
     prefix, order_type, _, label = EXITS[kind]
     client = f"{prefix}{asset}-{time.time_ns()}"
     # An ambiguous reply is safe: the next cycle finds the exit on the book or adds one.
-    with db:
-        db.execute("INSERT INTO stops VALUES(?,?,?,?,?,?,NULL,'open',NULL,NULL,NULL)",
+    with db.transaction():
+        db.execute("INSERT INTO stops VALUES(%s,%s,%s,%s,%s,%s,NULL,'open',NULL,NULL,NULL)",
                    (client, asset, side, str(size), str(price),
                     time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())))
     # No limitPrice: market on trigger, so a gap cannot leave the exit unfilled.
     reply = broker.futures("sendorder", orderType=order_type, symbol=market.SYMBOL[asset], side=side,
                            size=str(size), stopPrice=str(price), triggerSignal="mark",
                            reduceOnly="true", cliOrdId=client)["sendStatus"]
-    with db:
-        db.execute("UPDATE stops SET exchange_id=? WHERE client=?", (reply.get("order_id"), client))
+    with db.transaction():
+        db.execute("UPDATE stops SET exchange_id=%s WHERE client=%s", (reply.get("order_id"), client))
     if reply.get("status") != "placed" or not any(o["cliOrdId"] == client for o in account()["stops"]):
         raise Blocked(f"{asset} {label} not confirmed ({reply.get('status')}); position may be unprotected")
     logging.warning("%s: %s %s %s @ %s", asset, label, side, size, price)
@@ -228,18 +256,17 @@ def place_exit(db, kind, asset, side, size, price):
     return client
 
 
-def verified_sample(path, now):
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        row = db.execute("SELECT payload FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
-        if not row:
-            raise Blocked("No paper samples")
-        sample = json.loads(row[0])
-        if (sample["paused"] or not sample["signals"] or not 0 <= now - sample["ts"] <= 300
-                or sample["ts"] // market.DAY != now // market.DAY
-                or sample["version"] != "dynamic-1"):
-            raise Blocked("Stale, paused or invalid Dynamic signals")
-        if db.execute("SELECT 1 FROM errors WHERE ts>=?", (sample["ts"],)).fetchone():
-            raise Blocked("Unresolved worker error")
+def verified_sample(db, now):
+    row = db.execute("SELECT payload FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
+    if not row:
+        raise Blocked("No paper samples")
+    sample = json.loads(row[0])
+    if (sample["paused"] or not sample["signals"] or not 0 <= now - sample["ts"] <= 300
+            or sample["ts"] // market.DAY != now // market.DAY
+            or sample["version"] != "dynamic-1"):
+        raise Blocked("Stale, paused or invalid Dynamic signals")
+    if db.execute("SELECT 1 FROM errors WHERE ts>=%s", (sample["ts"],)).fetchone():
+        raise Blocked("Unresolved worker error")
     return sample
 
 
@@ -291,36 +318,36 @@ def plan(asset, sample, actual, books):
                 reduce_only=reducing, gross_usd=str(gross), target=str(target))
 
 
-def snapshot_for_review(db, directory):
-    if paused(directory):
+def snapshot_for_review(db):
+    if paused(db):
         raise Blocked("Paused")
     actual = account()
     reconcile(db, actual)
     ts, _, books, _ = market.snapshot(None)
-    sample = verified_sample(directory / "paper.sqlite", ts)
+    sample = verified_sample(db, ts)
     return ts, sample, actual, books
 
 
 def plan_for_day(db, ts, asset, sample, actual, books):
-    if db.execute("SELECT 1 FROM intents WHERE day=? AND asset=?",
+    if db.execute("SELECT 1 FROM intents WHERE day=%s AND asset=%s",
                   (ts // market.DAY, asset)).fetchone():
         raise Blocked("Already submitted today")
-    if db.execute("SELECT 1 FROM stops WHERE status='triggered' AND day=? AND asset=?",
+    if db.execute("SELECT 1 FROM stops WHERE status='triggered' AND day=%s AND asset=%s",
                   (ts // market.DAY, asset)).fetchone():
         raise Blocked("Exit executed today")
     return plan(asset, sample, actual, books)
 
 
-def paused(directory):
-    return (directory / "PAUSE").exists() or (Path("live-state") / "PAUSE").exists()
+def paused(db):
+    return store.paused(db, "paper", "live")
 
 
-def report(db, directory, actual, command):
+def report(db, actual, command):
     """Answer a Telegram command with a plain-language snapshot."""
     def log(kind, n=10):
         return "\n".join(f"{time.strftime('%d/%m %H:%M', time.gmtime(ts))} UTC {m}"
                          for ts, k, m in db.execute(
-            "SELECT ts,kind,message FROM events WHERE kind=? ORDER BY ts DESC LIMIT ?", (kind, n)))
+            "SELECT ts,kind,message FROM events WHERE kind=%s ORDER BY ts DESC LIMIT %s", (kind, n)))
     if command in ("/start", "/help", "/aiuto"):
         return ("/status  conto e posizioni reali\n/segnali  cosa dice Dynamic ora\n"
                 "/ordini  ultimi ordini reali\n/errori  ultimi errori e salti\n"
@@ -333,9 +360,9 @@ def report(db, directory, actual, command):
         return (f"*Conto Kraken Futures*\nMargine libero: {actual['margin']:.2f} USD\n"
                 f"Patrimonio: {actual['equity']:.2f} USD\nManutenzione: {actual['maintenance']:.2f} USD\n"
                 f"Ordini aperti: {actual['orders']}\nPosizioni: {p}\nUscite su Kraken: {stops}\n"
-                f"Stato: {'IN PAUSA' if paused(directory) else 'ATTIVO'}")
+                f"Stato: {'IN PAUSA' if paused(db) else 'ATTIVO'}")
     if command == "/segnali":
-        ts, sample, _, books = snapshot_for_review(db, directory)
+        ts, sample, _, books = snapshot_for_review(db)
         age = int(time.time()) - sample["ts"]
         lines = [f"Segnali di oggi (aggiornati {age}s fa, cambio {sample['fx']:.4f}):"]
         for s in TRADED:
@@ -355,23 +382,23 @@ def report(db, directory, actual, command):
     if command == "/errori":
         return log("error", 15) or "Nessun errore registrato."
     if command == "/paper":
-        ts, sample, _, _ = snapshot_for_review(db, directory)
+        ts, sample, _, _ = snapshot_for_review(db)
         out = [f"Simulazione (ultimo campione {int(time.time())-sample['ts']}s fa):"]
         for name, a in sample["accounts"].items():
             out.append(f"{name}: {a['nav']:.2f} EUR ({a['nav']/a.get('initial', 100 if name != 'shadow' else 10.3)-1:+.2%}) "
                        f"DD {a['dd']:.2%} | " + ", ".join(f"{s} {a[s]['lots']}" for s in ASSETS))
         return "\n".join(out)
     if command == "/pausa":
-        Path("live-state/PAUSE").touch()
+        store.pause(db, "live", True)
         return "Pausa attiva dal prossimo ciclo. Le posizioni restano aperte."
     if command == "/riprendi":
-        Path("live-state/PAUSE").unlink(missing_ok=True)
+        store.pause(db, "live", False)
         return "Ripreso. Nuovi ordini possibili dal prossimo ciclo."
     return None
 
 
-def prepare(db, directory, asset):
-    ts, sample, actual, books = snapshot_for_review(db, directory)
+def prepare(db, asset):
+    ts, sample, actual, books = snapshot_for_review(db)
     return ts, plan_for_day(db, ts, asset, sample, actual, books)
 
 
@@ -389,30 +416,30 @@ def recover(db, actual):
                          or number(f["size"]) <= 0 for f in fills)
             or sum(number(f["size"]) for f in fills) != number(order["size"])):
         raise Blocked("No exact fill match; manual review required")
-    with db:
-        db.execute("UPDATE intents SET status='filled' WHERE client=?", (client,))
+    with db.transaction():
+        db.execute("UPDATE intents SET status='filled' WHERE client=%s", (client,))
         reconcile(db, actual)
     print("Reconciled", client)
 
 
-def submit(db, directory, ts, order):
+def submit(db, ts, order):
     day, asset = ts // market.DAY, order["asset"]
-    client = str(uuid.uuid5(uuid.NAMESPACE_URL, f"astra-dynamic:{day}:{asset}"))
+    client = client_id(day, asset)
     fields = dict(orderType="fok", symbol=order["symbol"], side=order["side"],
                   size=order["size"], limitPrice=order["limit"], cliOrdId=client)
     if order["reduce_only"]:
         fields["reduceOnly"] = "true"
     now = int(time.time())
-    if paused(directory) or not 0 <= now-ts <= 10 or now // market.DAY != day:
+    if paused(db) or not 0 <= now-ts <= 10 or now // market.DAY != day:
         raise Blocked("Paused or stale before submission; no order sent")
     # Commit before the exchange mutation. Any ambiguous outcome locks further activity.
     # No cancel-after timer: a FOK never rests, and the timer would cancel our stops.
-    with db:
-        db.execute("INSERT INTO intents VALUES(?,?,?,?,?,NULL)",
+    with db.transaction():
+        db.execute("INSERT INTO intents VALUES(%s,%s,%s,%s,%s,NULL)",
                    (day, asset, client, json.dumps(order), "pending"))
     response = broker.futures("sendorder", **fields)["sendStatus"]
-    with db:
-        db.execute("UPDATE intents SET exchange_id=? WHERE client=?", (response.get("order_id"), client))
+    with db.transaction():
+        db.execute("UPDATE intents SET exchange_id=%s WHERE client=%s", (response.get("order_id"), client))
     actual = account()
     # Kraken reports a filled FOK as "placed" with EXECUTION events covering its size.
     filled = sum(number(e["amount"]) for e in response.get("orderEvents") or [] if e.get("type") == "EXECUTION")
@@ -421,24 +448,24 @@ def submit(db, directory, ts, order):
             or not response.get("order_id")
             or actual["orders"] or actual["sizes"][asset] != number(order["after"])):
         raise Blocked("Execution not confirmed; inspect pending journal and Kraken fills")
-    with db:
-        db.execute("UPDATE intents SET status='filled' WHERE client=?", (client,))
+    with db.transaction():
+        db.execute("UPDATE intents SET status='filled' WHERE client=%s", (client,))
     reconcile(db, actual)
     print("Confirmed", client, "available margin USD", actual["margin"])
 
 
 def event(db, kind, message):
-    with db:
+    with db.transaction():
         # ts is the primary key: nudge events that share a second.
-        db.execute("INSERT INTO events SELECT max(?, coalesce(max(ts)+1, 0)),?,? FROM events",
+        db.execute("INSERT INTO events SELECT greatest(%s, coalesce(max(ts)+1, 0)),%s,%s FROM events",
                    (int(time.time()), kind, str(message)[:500]))
 
 
-def tick(db, directory):
+def tick(db):
     """One unattended pass: at most one order per UTC day and asset."""
-    ts, sample, actual, books = snapshot_for_review(db, directory)
+    ts, sample, actual, books = snapshot_for_review(db)
     for asset in TRADED:
-        ts, sample, actual, books = snapshot_for_review(db, directory)
+        ts, sample, actual, books = snapshot_for_review(db)
         try:
             order = plan_for_day(db, ts, asset, sample, actual, books)
         except Blocked as exc:
@@ -447,7 +474,7 @@ def tick(db, directory):
                 event(db, "skip", f"{asset}: {exc}")
                 notify.send(f"_{asset} saltato_\n{exc}")
             continue
-        submit(db, directory, ts, order)
+        submit(db, ts, order)
         logging.warning("%s: EXECUTED %s", asset, json.dumps(order))
         event(db, "order", f"{asset} {order['side']} {order['size']} @ {order['limit']} -> {order['after']}")
         notify.send(f"_ORDINE ESEGUITO_ {asset}\n{order['side']} {order['size']} @ {order['limit']} "
@@ -456,12 +483,12 @@ def tick(db, directory):
                     f"Margine libero: {account()['margin']:.2f} USD")
 
 
-def cycle(db, directory):
+def cycle(db):
     # Stops run first and last, even when signals are stale, trading is paused or an order fails.
-    for step in (lambda: protect(db, directory), lambda: tick(db, directory), lambda: protect(db, directory)):
+    for step in (lambda: protect(db), lambda: tick(db), lambda: protect(db)):
         try:
             step()
-        except (Blocked, OSError, sqlite3.Error, KeyError, TypeError,
+        except (Blocked, OSError, psycopg.Error, KeyError, TypeError,
                 ArithmeticError, ValueError) as exc:
             reason = exc if isinstance(exc, Blocked) else type(exc).__name__
             logging.exception("Live step failed: %s", exc)
@@ -469,24 +496,27 @@ def cycle(db, directory):
             notify.send(f"_ATTENZIONE_ ciclo live con errori\n{reason}")
 
 
+def answer(command):
+    # The Telegram thread must not share a connection with a transaction in progress.
+    with closing(store.connect(create=False)) as db:
+        return report(db, account(), command)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Kraken Futures · supervised or unattended execution")
     parser.add_argument("command", choices=["status", "check", "review", "recover", "run"])
     parser.add_argument("--asset", choices=TRADED)
     args = parser.parse_args()
-    directory = Path(os.getenv("ASTRA_DATA", "data"))
-    if not (directory / "paper.sqlite").is_file():
-        raise Blocked("Start the paper worker first")
-    # Never mount the live audit trail in the worker or dashboard.
-    private = Path("live-state")
-    private.mkdir(mode=0o700, exist_ok=True)
-    with (private / "live.lock").open("a") as lock, closing(journal(private / "live.sqlite")) as db:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with closing(store.connect()) as db:
+        # Held by the journal's own connection: losing it also stops this process from ordering.
+        if not store.lock(db, "astra-live"):
+            raise Blocked("Another live process is running")
         actual = account()
         print("Kraken production · USD", actual)
         if args.command == "recover":
             recover(db, actual)
             return
+        adopt(db, actual)
         # The daemon reconciles inside each cycle, after journaling stops hit while it was down.
         if args.command != "run":
             reconcile(db, actual)
@@ -495,12 +525,12 @@ def main():
         if args.command == "run":
             logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
             notify.send(f"{notify.NAME} avviato in _LIVE_ automatico\nMargine: {actual['margin']:.2f} USD\nScrivi /help per i comandi.")
-            telegram.start(lambda c: report(db, directory, account(), c))
+            telegram.start(answer)
             while True:
-                cycle(db, directory)
+                cycle(db)
                 time.sleep(120)
         if args.command == "check":
-            ts, sample, actual, books = snapshot_for_review(db, directory)
+            ts, sample, actual, books = snapshot_for_review(db)
             for asset in TRADED:
                 try:
                     order = plan_for_day(db, ts, asset, sample, actual, books)
@@ -511,23 +541,23 @@ def main():
             return
         if not args.asset or not sys.stdin.isatty():
             raise Blocked("Interactive terminal and --asset required")
-        ts, order = prepare(db, directory, args.asset)
+        ts, order = prepare(db, args.asset)
         print("REAL FUTURES · FOK", json.dumps(order, indent=2))
         print("Reduce-only stop loss and take profit follow. They do not guarantee the exit price.")
         prompt = f"CONFIRM {order['side']} {order['size']} {order['symbol']} {order['limit']}"
         if input(f"Type {prompt} to approve both actions: ") != prompt:
             raise Blocked("Not confirmed")
-        fresh, updated = prepare(db, directory, args.asset)
+        fresh, updated = prepare(db, args.asset)
         if updated != order or not 0 <= fresh-ts <= 60 or fresh // market.DAY != ts // market.DAY:
             raise Blocked("Changed or expired proposal; review again")
         try:
-            submit(db, directory, fresh, updated)
+            submit(db, fresh, updated)
         finally:
-            protect(db, directory)
+            protect(db)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (Blocked, OSError, sqlite3.Error, KeyError, TypeError, ArithmeticError, ValueError) as exc:
+    except (Blocked, OSError, psycopg.Error, KeyError, TypeError, ArithmeticError, ValueError) as exc:
         sys.exit(f"STOP: {exc if isinstance(exc, Blocked) else type(exc).__name__}. Check journal before retrying.")

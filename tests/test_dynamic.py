@@ -1,6 +1,5 @@
+from contextlib import closing
 import os
-from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -12,8 +11,10 @@ from astra.accounting import hourly_cost, mark, order_lots
 from astra.market import validate_book
 from astra.dashboard import report
 from astra.replay import seed, verify
-from astra.service import connect, daily, latest, record
+from astra.service import daily, latest, record
 from astra.strategy import band, combine, signals
+from astra import store
+from database import connect, schema
 
 
 class Rules(unittest.TestCase):
@@ -39,7 +40,7 @@ class Rules(unittest.TestCase):
             validate_book(100, 101)
 
     def test_invalid_data_not_cached(self):
-        db = connect(":memory:")
+        db = connect(self)
         with patch("astra.market.candles", return_value=[[1498867200, 1, 2, 1, 1, 1]]):
             with self.assertRaises(ValueError):
                 daily(db, 1798416000, None)
@@ -48,15 +49,17 @@ class Rules(unittest.TestCase):
 
 class Journal(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name) / "test.db"
-        self.db = connect(self.path)
+        self.dsn = schema(self)
+        self.db = store.connect(self.dsn)
         self.books = {s: dict(bid=999, ask=1001, bidSize=5, askSize=5) for s in ASSETS}
         self.targets = {s: {"target": -.4} for s in ASSETS}
 
     def tearDown(self):
         self.db.close()
+
+    def report(self, *args):
+        with closing(store.connect(self.dsn, create=False)) as db:
+            return report(db, *args)
 
     def tick(self, ts, paused=False):
         rates = {s: {k: 1 for k in range(0, ts+1, 3600)} for s in ASSETS}
@@ -67,7 +70,7 @@ class Journal(unittest.TestCase):
         first = self.tick(1800)["accounts"]["100"]["BTC"]
         self.assertAlmostEqual(first["nav"], 50 - .02 - .02 * 999 * .0005)
         self.db.close()
-        self.db = connect(self.path)
+        self.db = store.connect(self.dsn)
         second = self.tick(3600)["accounts"]["100"]["BTC"]
         self.assertEqual(second["delta"], 0)
         self.assertAlmostEqual(second["nav"], first["nav"] + .01)
@@ -76,6 +79,14 @@ class Journal(unittest.TestCase):
         self.tick(3 * 86400)
         self.assertEqual(self.db.execute("SELECT count(*) FROM decisions").fetchone()[0], 16)
         self.assertEqual(self.db.execute("SELECT count(*) FROM closes").fetchone()[0], 2)
+
+    def test_single_writer(self):
+        other = store.connect(self.dsn)
+        self.assertTrue(store.lock(self.db, self.dsn))
+        self.assertFalse(store.lock(other, self.dsn))
+        self.db.close()
+        self.assertTrue(store.lock(other, self.dsn))
+        other.close()
 
     def test_historical_gap_is_flagged(self):
         self.tick(100)
@@ -93,16 +104,16 @@ class Journal(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM decisions").fetchone()[0], 0)
 
     def test_dashboard(self):
-        self.assertEqual(report(self.path, 100, 1, 0), {"error": None})
+        self.assertEqual(self.report( 100, 1, 0), {"error": None})
         first = self.tick(1800)
         second = self.tick(3600)
-        view = report(self.path, 100, 1, 0)
+        view = self.report( 100, 1, 0)
         self.assertEqual(view["points"], [(s["ts"], s["accounts"]["100"]["nav"]) for s in (first, second)])
         self.assertEqual(len(view["decisions"]), 2)
         self.assertAlmostEqual(view["funding"], -.02)
         self.assertEqual(latest(self.db), second)
         self.tick(86400)
-        self.assertEqual([t for t, _ in report(self.path, 500, 7, 0)["points"]], [3600, 86400])
+        self.assertEqual([t for t, _ in self.report( 500, 7, 0)["points"]], [3600, 86400])
 
     def test_shadow_converts_once_and_skips_small_orders(self):
         books = {s: dict(bid=p, ask=p, bidSize=1, askSize=1)
@@ -111,7 +122,7 @@ class Journal(unittest.TestCase):
         rates = {s: {0: 0} for s in ASSETS}
         for ts, fx in [(100, 1.1), (200, 1.2)]:
             record(self.db, latest(self.db), (ts, fx, books, rates), targets, .0005, False)
-        view = report(self.path, "shadow", 1, 0)
+        view = self.report( "shadow", 1, 0)
         self.assertEqual(view["initial"], 10)
         self.assertEqual(view["points"], [(100, 10), (200, 10)])
         self.assertEqual([leg["reason"] for _, _, leg in view["decisions"]], ["below_step"] * 2)

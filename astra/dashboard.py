@@ -4,7 +4,6 @@ import json
 import logging
 import math
 import os
-import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime, timezone
@@ -13,23 +12,23 @@ from pathlib import Path
 from threading import Lock
 from urllib.request import Request, urlopen
 
-from . import ASSETS, CAPITALS, SHADOW_USD, STEPS
+import psycopg
 
-DATA = Path(os.getenv("ASTRA_DATA", "data")) / "paper.sqlite"
+from . import ASSETS, CAPITALS, SHADOW_USD, STEPS, store
+
 # Hosts allowed to serve the page; a reverse proxy forwards the public hostname.
 HOSTS = tuple(h.strip() for h in os.getenv("DASHBOARD_HOSTS", "127.0.0.1,localhost").split(",") if h.strip())
 PAGE = Path(__file__).with_name("dashboard.html").read_bytes()
 DAY = 86400
 
 
-def report(path, capital, period, page):
-    """Keep the read transaction short and never hold it over network I/O."""
-    if not path.exists():
-        return {}
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("BEGIN")
+def report(db, capital, period, page):
+    """One consistent, read-only snapshot."""
+    db.read_only = True
+    db.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    with db.transaction():
         row = db.execute("SELECT payload FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
-        error = db.execute("SELECT ts,message FROM errors ORDER BY rowid DESC LIMIT 1").fetchone()
+        error = db.execute("SELECT ts,message FROM errors ORDER BY id DESC LIMIT 1").fetchone()
         if not row:
             return {"error": error}
         state = json.loads(row[0])
@@ -41,19 +40,19 @@ def report(path, capital, period, page):
         account = state["accounts"][key]
         if period == 1:
             points = list(db.execute(
-                "SELECT ts,json_extract(payload,?) AS nav FROM samples WHERE ts>=? AND nav IS NOT NULL ORDER BY ts",
-                (f'$.accounts."{key}".nav', start)))
+                "SELECT ts,nav FROM (SELECT ts,(payload::json->'accounts'->%s->>'nav')::float8 AS nav "
+                "FROM samples WHERE ts>=%s) s WHERE nav IS NOT NULL ORDER BY ts", (key, start)))
         else:
             points = [(ts, nav) for ts, payload in db.execute(
-                "SELECT ts,payload FROM closes WHERE ts>=? ORDER BY ts", (start,))
+                "SELECT ts,payload FROM closes WHERE ts>=%s ORDER BY ts", (start,))
                 if (nav := json.loads(payload).get(key)) is not None]
             points.append((now, account["nav"]))
         decisions = db.execute(
-            "SELECT ts,asset,payload FROM decisions WHERE capital=? ORDER BY day DESC,asset LIMIT 21 OFFSET ?",
-            (capital, page * 20)).fetchall()
+            "SELECT ts,asset,payload FROM decisions WHERE capital=%s ORDER BY day DESC,asset LIMIT 21 OFFSET %s",
+            (key, page * 20)).fetchall()
         totals = db.execute("""
-            SELECT sum(json_extract(payload,'$.commission')),sum(json_extract(payload,'$.spread'))
-            FROM decisions WHERE capital=?""", (capital,)).fetchone()
+            SELECT sum((payload::json->>'commission')::float8),sum((payload::json->>'spread')::float8)
+            FROM decisions WHERE capital=%s""", (key,)).fetchone()
         return dict(ts=now, paused=state["paused"], fx=state["fx"], steps=STEPS,
                     initial=account.get("initial", capital), shadow_usd=SHADOW_USD,
                     error=error if error and error[0] >= now else None,
@@ -110,10 +109,12 @@ class Handler(BaseHTTPRequestHandler):
                 capital = parts[2] if parts[2] == "shadow" else int(parts[2])
                 period, page = map(int, parts[3:])
                 if capital in (*CAPITALS, "shadow") and period in (1, 7, 30, 365, 0) and 0 <= page <= 100000:
-                    return self.reply(json.dumps(report(DATA, capital, period, page)).encode())
+                    with closing(store.connect(create=False)) as db:
+                        body = json.dumps(report(db, capital, period, page)).encode()
+                    return self.reply(body)
         except ValueError:
             return self.send_error(400)
-        except sqlite3.Error:
+        except psycopg.Error:
             logging.exception("Journal unavailable")
             return self.send_error(503)
         self.send_error(404)

@@ -1,11 +1,10 @@
 import json
 import logging
-import sqlite3
 import time
 from datetime import datetime, timezone
 from zipfile import ZipFile
 
-from . import ASSETS, CAPITALS, SHADOW_USD, STEPS, market
+from . import ASSETS, CAPITALS, SHADOW_USD, STEPS, market, store
 from .accounting import hourly_cost, mark
 from .replay import seed
 from .strategy import signals
@@ -15,32 +14,18 @@ def utc(ts):
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 
-def connect(path):
-    db = sqlite3.connect(path, timeout=15)
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS candles(asset TEXT, ts INTEGER, row TEXT, PRIMARY KEY(asset,ts));
-        CREATE TABLE IF NOT EXISTS signals(day INTEGER PRIMARY KEY, payload TEXT);
-        CREATE TABLE IF NOT EXISTS decisions(day INTEGER, capital INTEGER, asset TEXT,
-            ts INTEGER, payload TEXT, PRIMARY KEY(day,capital,asset));
-        CREATE TABLE IF NOT EXISTS samples(ts INTEGER PRIMARY KEY, payload TEXT);
-        CREATE TABLE IF NOT EXISTS closes(day INTEGER PRIMARY KEY, ts INTEGER, payload TEXT);
-        CREATE TABLE IF NOT EXISTS errors(ts INTEGER, message TEXT);
-    """)
-    return db
-
-
 def encode(value):
     return json.dumps(value, allow_nan=False, separators=(",", ":"))
 
 
 def daily(db, day, archive):
-    saved = db.execute("SELECT payload FROM signals WHERE day=?", (day,)).fetchone()
+    saved = db.execute("SELECT payload FROM signals WHERE day=%s", (day,)).fetchone()
     if saved:
         return json.loads(saved[0])
     history, pending = {}, []
     for asset in ASSETS:
         rows = [json.loads(r) for r, in db.execute(
-            "SELECT row FROM candles WHERE asset=? ORDER BY ts", (asset,))]
+            "SELECT row FROM candles WHERE asset=%s ORDER BY ts", (asset,))]
         fresh = []
         if not rows and archive:
             with ZipFile(archive) as source:
@@ -51,9 +36,9 @@ def daily(db, day, archive):
         pending.extend((asset, r[0], encode(r)) for r in fresh)
     frames = signals(history, utc(day - market.DAY)[:10])
     result = {s: frame.iloc[-1].to_dict() for s, frame in frames.items()}
-    with db:
-        db.executemany("INSERT INTO candles VALUES(?,?,?)", pending)
-        db.execute("INSERT INTO signals VALUES(?,?)", (day, encode(result)))
+    with db.transaction():
+        db.cursor().executemany("INSERT INTO candles VALUES(%s,%s,%s)", pending)
+        db.execute("INSERT INTO signals VALUES(%s,%s)", (day, encode(result)))
     return result
 
 
@@ -85,9 +70,9 @@ def record(db, previous, quote, targets, fee, paused):
     costs = {s: hourly_cost(rates[s], since, now) for s in ASSETS}
     if all(hour in rates[s] for s in ASSETS):
         state["rates"] = {"hour": hour, **{s: rates[s][hour] for s in ASSETS}}
-    with db:
+    with db.transaction():
         if since < day:
-            db.execute("INSERT INTO closes VALUES(?,?,?)",
+            db.execute("INSERT INTO closes VALUES(%s,%s,%s)",
                        (since // market.DAY * market.DAY, since,
                         encode({k: a["nav"] for k, a in previous["accounts"].items()})))
         budgets = {str(n): n for n in CAPITALS}
@@ -97,7 +82,7 @@ def record(db, previous, quote, targets, fee, paused):
             account = {"initial": capital}
             for asset in ASSETS:
                 key = (day, name, asset)
-                done = db.execute("SELECT 1 FROM decisions WHERE day=? AND capital=? AND asset=?", key).fetchone()
+                done = db.execute("SELECT 1 FROM decisions WHERE day=%s AND capital=%s AND asset=%s", key).fetchone()
                 decide = not done and not paused and targets is not None
                 target = targets[asset]["target"] if decide else None
                 leg = mark(capital, asset, old.get(asset, {}), books[asset], fx, costs[asset], target, fee)
@@ -107,17 +92,17 @@ def record(db, previous, quote, targets, fee, paused):
                 leg["estimated"] = prior.get("estimated", False) or asset in state["estimated_zero_hours"]
                 account[asset] = leg
                 if decide:
-                    db.execute("INSERT INTO decisions VALUES(?,?,?,?,?)", (*key, now, encode(leg)))
+                    db.execute("INSERT INTO decisions VALUES(%s,%s,%s,%s,%s)", (*key, now, encode(leg)))
             nav = sum(account[s]["nav"] for s in ASSETS)
             peak = max(old.get("peak", capital), nav)
             account.update(nav=nav, peak=peak, dd=nav / peak - 1,
                            worst=min(old.get("worst", 0), nav / peak - 1))
             state["accounts"][name] = account
-        db.execute("INSERT INTO samples VALUES(?,?)", (now, encode(state)))
+        db.execute("INSERT INTO samples VALUES(%s,%s)", (now, encode(state)))
     return state
 
 
-def cycle(db, directory, archive, fee):
+def cycle(db, archive, fee):
     day = int(time.time()) // market.DAY * market.DAY
     previous = latest(db)
     try:
@@ -129,7 +114,7 @@ def cycle(db, directory, archive, fee):
     quote = market.snapshot(previous.get("ts"), previous.get("rates"))
     if quote[0] // market.DAY * market.DAY != day:
         raise ValueError("UTC rollover during update; retry")
-    state = record(db, previous, quote, targets, fee, (directory / "PAUSE").exists())
+    state = record(db, previous, quote, targets, fee, store.paused(db, "paper"))
     if targets is None:
         raise error
     return state
@@ -137,7 +122,7 @@ def cycle(db, directory, archive, fee):
 
 def status(db):
     state = latest(db)
-    error = db.execute("SELECT ts,message FROM errors ORDER BY rowid DESC LIMIT 1").fetchone()
+    error = db.execute("SELECT ts,message FROM errors ORDER BY id DESC LIMIT 1").fetchone()
     if error and error[0] >= state.get("ts", 0):
         print("ALERT", utc(error[0]), error[1])
     if not state:

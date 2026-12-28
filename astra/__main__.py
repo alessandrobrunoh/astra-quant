@@ -1,11 +1,9 @@
 import argparse
-import fcntl
 import logging
 import os
-from pathlib import Path
 import time
 
-from . import service
+from . import service, store
 from .replay import verify
 
 
@@ -19,39 +17,33 @@ def main():
             parser.error("replay requires --archive")
         verify(args.archive)
         return
-    directory = Path(os.getenv("ASTRA_DATA", "data"))
-    directory.mkdir(parents=True, exist_ok=True)
+    db = store.connect()
     if args.command in ("pause", "resume"):
-        flag = directory / "PAUSE"
-        if args.command == "pause":
-            flag.touch()
-        else:
-            flag.unlink(missing_ok=True)
+        store.pause(db, "paper", args.command == "pause")
         print("PAPER:", args.command, "requested for next cycle")
         return
-    db = service.connect(directory / "paper.sqlite")
     if args.command == "status":
         raise SystemExit(0 if service.status(db) else 1)
     fee = float(os.getenv("TAKER_FEE", ".0005"))
     if not 0 <= fee < .1:
         parser.error("Invalid TAKER_FEE fraction")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    with (directory / "writer.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        while True:
-            try:
-                state = service.cycle(db, directory, args.archive, fee)
-                logging.info("PAPER %s", {k: round(a["nav"], 2) for k, a in state["accounts"].items()})
-            except Exception as exc:
-                with db:
-                    db.execute("INSERT INTO errors VALUES(?,?)", (int(time.time()), str(exc)))
-                logging.exception("PAPER cycle failed")
-                if args.command == "once":
-                    raise
+    # The lock dies with this connection, which also carries every write.
+    if not store.lock(db, "astra-paper"):
+        parser.error("Another paper worker is running")
+    while True:
+        try:
+            state = service.cycle(db, args.archive, fee)
+            logging.info("PAPER %s", {k: round(a["nav"], 2) for k, a in state["accounts"].items()})
+        except Exception as exc:
+            db.execute("INSERT INTO errors(ts,message) VALUES(%s,%s)", (int(time.time()), str(exc)))
+            logging.exception("PAPER cycle failed")
             if args.command == "once":
-                service.status(db)
-                return
-            time.sleep(120)
+                raise
+        if args.command == "once":
+            service.status(db)
+            return
+        time.sleep(120)
 
 
 if __name__ == "__main__":
