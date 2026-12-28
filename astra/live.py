@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-from . import ASSETS, STEPS, broker, market, notify
+from . import ASSETS, STEPS, broker, market, notify, telegram
 from .broker import Blocked
 
 
@@ -46,9 +46,10 @@ def account():
 
 def journal(path):
     db = sqlite3.connect(path)
-    db.execute("""CREATE TABLE IF NOT EXISTS intents(
+    db.executescript("""CREATE TABLE IF NOT EXISTS intents(
         day INTEGER, asset TEXT, client TEXT UNIQUE, plan TEXT, status TEXT,
-        exchange_id TEXT, PRIMARY KEY(day,asset))""")
+        exchange_id TEXT, PRIMARY KEY(day,asset));
+        CREATE TABLE IF NOT EXISTS events(ts INTEGER PRIMARY KEY, kind TEXT, message TEXT)""")
     return db
 
 
@@ -121,7 +122,7 @@ def plan(asset, sample, actual, books):
 
 
 def snapshot_for_review(db, directory):
-    if (directory / "PAUSE").exists():
+    if paused(directory):
         raise Blocked("Paused")
     actual = account()
     reconcile(db, actual)
@@ -135,6 +136,63 @@ def plan_for_day(db, ts, asset, sample, actual, books):
                   (ts // market.DAY, asset)).fetchone():
         raise Blocked("Already submitted today")
     return plan(asset, sample, actual, books)
+
+
+def paused(directory):
+    return (directory / "PAUSE").exists() or (Path("live-state") / "PAUSE").exists()
+
+
+def report(db, directory, actual, command):
+    """Answer a Telegram command with a plain-language snapshot."""
+    def log(kind, n=10):
+        return "\n".join(f"{time.strftime('%d/%m %H:%M', time.gmtime(ts))} UTC {m}"
+                         for ts, k, m in db.execute(
+            "SELECT ts,kind,message FROM events WHERE kind=? ORDER BY ts DESC LIMIT ?", (kind, n)))
+    if command in ("/start", "/help", "/aiuto"):
+        return ("/status  conto e posizioni reali\n/segnali  cosa dice Dynamic ora\n"
+                "/ordini  ultimi ordini reali\n/errori  ultimi errori e salti\n"
+                "/paper  andamento simulato\n/pausa  blocca nuovi ordini\n/riprendi  sblocca\n"
+                "/help  questo elenco")
+    if command == "/status":
+        p = ", ".join(f"{s} {a:+}" for s, a in actual["sizes"].items())
+        return (f"*Conto Kraken Futures*\nMargine libero: {actual['margin']:.2f} USD\n"
+                f"Patrimonio: {actual['equity']:.2f} USD\nManutenzione: {actual['maintenance']:.2f} USD\n"
+                f"Ordini aperti: {actual['orders']}\nPosizioni: {p}\n"
+                f"Stato: {'IN PAUSA' if paused(directory) else 'ATTIVO'}")
+    if command == "/segnali":
+        ts, sample, _, books = snapshot_for_review(db, directory)
+        age = int(time.time()) - sample["ts"]
+        lines = [f"Segnali di oggi (aggiornati {age}s fa, cambio {sample['fx']:.4f}):"]
+        for s in ASSETS:
+            t = sample["signals"][s]
+            mid = (books[s]["bid"] + books[s]["ask"]) / 2
+            lines.append(f"{s}: target {t['target']:+.1%} | A {t['a']:+.2f} B {t['b']:+.2f} P {t['p']:+.2f} "
+                         f"| mom {t['mom']:+.2f} vol {t['vol']:.2f} | boost {'sì' if t['boost'] else 'no'} "
+                         f"| prezzo {mid:.1f}")
+        return "\n".join(lines)
+    if command == "/ordini":
+        rows = db.execute("SELECT day,asset,plan,status,client FROM intents ORDER BY day DESC,asset LIMIT 10").fetchall()
+        if not rows:
+            return "Nessun ordine reale inviato da Astra finora."
+        return "\n".join(f"{time.strftime('%d/%m/%Y', time.gmtime(day))} UTC {a} {json.loads(pl)['side']} "
+                         f"{json.loads(pl)['size']} @ {json.loads(pl)['limit']} → pos {json.loads(pl)['after']} [{st}]"
+                         for day, a, pl, st, _ in rows)
+    if command == "/errori":
+        return log("error", 15) or "Nessun errore registrato."
+    if command == "/paper":
+        ts, sample, _, _ = snapshot_for_review(db, directory)
+        out = [f"Simulazione (ultimo campione {int(time.time())-sample['ts']}s fa):"]
+        for name, a in sample["accounts"].items():
+            out.append(f"{name}: {a['nav']:.2f} EUR ({a['nav']/a.get('initial', 100 if name != 'shadow' else 10.3)-1:+.2%}) "
+                       f"DD {a['dd']:.2%} | " + ", ".join(f"{s} {a[s]['lots']}" for s in ASSETS))
+        return "\n".join(out)
+    if command == "/pausa":
+        Path("live-state/PAUSE").touch()
+        return "Pausa attiva dal prossimo ciclo. Le posizioni restano aperte."
+    if command == "/riprendi":
+        Path("live-state/PAUSE").unlink(missing_ok=True)
+        return "Ripreso. Nuovi ordini possibili dal prossimo ciclo."
+    return None
 
 
 def prepare(db, directory, asset):
@@ -177,7 +235,7 @@ def submit(db, directory, ts, order):
     if not timer.get("status", {}).get("triggerTime"):
         raise Blocked("Cancellation timer not acknowledged; no order sent")
     now = int(time.time())
-    if (directory / "PAUSE").exists() or not 0 <= now-ts <= 10 or now // market.DAY != day:
+    if paused(directory) or not 0 <= now-ts <= 10 or now // market.DAY != day:
         raise Blocked("Paused or stale before submission; inspect pending journal")
     response = broker.futures("sendorder", **fields)["sendStatus"]
     with db:
@@ -192,6 +250,11 @@ def submit(db, directory, ts, order):
     print("Confirmed", client, "available margin USD", actual["margin"])
 
 
+def event(db, kind, message):
+    with db:
+        db.execute("INSERT INTO events VALUES(?,?,?)", (int(time.time()), kind, str(message)[:500]))
+
+
 def tick(db, directory):
     """One unattended pass: at most one order per UTC day and asset."""
     ts, sample, actual, books = snapshot_for_review(db, directory)
@@ -201,9 +264,13 @@ def tick(db, directory):
             order = plan_for_day(db, ts, asset, sample, actual, books)
         except Blocked as exc:
             logging.info("%s: no order (%s)", asset, exc)
+            if str(exc) != "No executable change at the contract step" and str(exc) != "Already submitted today":
+                event(db, "skip", f"{asset}: {exc}")
+                notify.send(f"_{asset} saltato_\n{exc}")
             continue
         submit(db, directory, ts, order)
         logging.warning("%s: EXECUTED %s", asset, json.dumps(order))
+        event(db, "order", f"{asset} {order['side']} {order['size']} @ {order['limit']} -> {order['after']}")
         notify.send(f"_ORDINE ESEGUITO_ {asset}\n{order['side']} {order['size']} @ {order['limit']} "
                     f"({order['reduce_only'] and 'riduzione' or 'apertura'})\n"
                     f"Posizione: {order['before']} → {order['after']}\n"
@@ -233,13 +300,15 @@ def main():
             return
         if args.command == "run":
             logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-            notify.send(f"{notify.NAME} avviato in _LIVE_ automatico\nMargine: {actual['margin']:.2f} USD")
+            notify.send(f"{notify.NAME} avviato in _LIVE_ automatico\nMargine: {actual['margin']:.2f} USD\nScrivi /help per i comandi.")
+            telegram.start(lambda c: report(db, directory, account(), c))
             while True:
                 try:
                     tick(db, directory)
                 except (Blocked, OSError, sqlite3.Error, KeyError, TypeError,
                         ArithmeticError, ValueError) as exc:
                     logging.exception("Live cycle skipped: %s", exc)
+                    event(db, "error", exc if isinstance(exc, Blocked) else type(exc).__name__)
                     notify.send(f"_ATTENZIONE_ ciclo live saltato\n{exc if isinstance(exc, Blocked) else type(exc).__name__}")
                 time.sleep(120)
         if args.command == "check":

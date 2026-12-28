@@ -3,6 +3,8 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -196,3 +198,35 @@ class Telegram(unittest.TestCase):
              patch("astra.notify.urlopen", return_value=reply) as net:
             self.assertTrue(notify.send("x"))
             self.assertIn("/bott/sendMessage", net.call_args.args[0].full_url)
+
+
+class Commands(unittest.TestCase):
+    def test_report_and_pause(self):
+        from astra import telegram
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name)
+        db = live.journal(directory / "live.sqlite")
+        self.addCleanup(db.close)
+        actual = dict(sizes={"BTC": live.number(".0001"), "ETH": live.number(0)}, orders=0,
+                      equity=live.number("52.7"), margin=live.number("51.7"), maintenance=live.number(".24"))
+        with patch("astra.live.paused", return_value=False):
+            self.assertIn("Margine libero: 51.70", live.report(db, directory, actual, "/status"))
+            self.assertIn("BTC +0.0001", live.report(db, directory, actual, "/status"))
+            self.assertIn("/segnali", live.report(db, directory, actual, "/help"))
+            self.assertIn("Nessun ordine", live.report(db, directory, actual, "/ordini"))
+        self.assertIsNone(live.report(db, directory, actual, "/ignota"))
+        sent = []
+        inbox = [{"update_id": 1, "message": {"chat": {"id": 5}, "text": "/help"}}]
+        def fake_api(token, method, **payload):
+            if method == "getUpdates":
+                if not inbox:
+                    raise KeyboardInterrupt
+                return {"ok": True, "result": [inbox.pop()]}
+            sent.append((method, payload))
+            return {"ok": True}
+        with patch("astra.telegram.api", side_effect=fake_api), patch.object(threading, "Thread") as thread:
+            telegram.poll("tok", lambda c: "answer")
+            with self.assertRaises(KeyboardInterrupt):
+                thread.call_args.kwargs["target"]()
+        self.assertEqual(sent, [("sendMessage", {"chat_id": 5, "text": "answer"})])
