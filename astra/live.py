@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-from . import ASSETS, STEPS, broker, market
+from . import ASSETS, STEPS, broker, market, notify
 from .broker import Blocked
 
 
@@ -204,6 +204,10 @@ def tick(db, directory):
             continue
         submit(db, directory, ts, order)
         logging.warning("%s: EXECUTED %s", asset, json.dumps(order))
+        notify.send(f"_ORDINE ESEGUITO_ {asset}\n{order['side']} {order['size']} @ {order['limit']} "
+                    f"({order['reduce_only'] and 'riduzione' or 'apertura'})\n"
+                    f"Posizione: {order['before']} → {order['after']}\n"
+                    f"Margine libero: {account()['margin']:.2f} USD")
 
 
 def main():
@@ -229,12 +233,14 @@ def main():
             return
         if args.command == "run":
             logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+            notify.send(f"{notify.NAME} avviato in _LIVE_ automatico\nMargine: {actual['margin']:.2f} USD")
             while True:
                 try:
                     tick(db, directory)
                 except (Blocked, OSError, sqlite3.Error, KeyError, TypeError,
                         ArithmeticError, ValueError) as exc:
                     logging.exception("Live cycle skipped: %s", exc)
+                    notify.send(f"_ATTENZIONE_ ciclo live saltato\n{exc if isinstance(exc, Blocked) else type(exc).__name__}")
                 time.sleep(120)
         if args.command == "check":
             ts, sample, actual, books = snapshot_for_review(db, directory)

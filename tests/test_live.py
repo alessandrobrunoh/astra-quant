@@ -181,3 +181,18 @@ class Unattended(unittest.TestCase):
 
     def send_count(self):
         return self.db.execute("SELECT count(*) FROM intents WHERE status='filled'").fetchone()[0]
+
+
+class Telegram(unittest.TestCase):
+    def test_sends_only_when_configured(self):
+        from astra import notify
+        with patch.dict(notify.os.environ, {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_CHAT_ID": ""}), \
+             patch("astra.notify.Path.exists", return_value=False):
+            self.assertFalse(notify.send("x"))
+        reply = io.BytesIO(b"{}")
+        reply.status = 200
+        with patch.dict(notify.os.environ, {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"}), \
+             patch("astra.notify.Path.exists", return_value=False), \
+             patch("astra.notify.urlopen", return_value=reply) as net:
+            self.assertTrue(notify.send("x"))
+            self.assertIn("/bott/sendMessage", net.call_args.args[0].full_url)
