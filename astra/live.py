@@ -1,4 +1,6 @@
-"""Supervised Futures execution. Never imported by the paper loop or web server."""
+"""Kraken Futures execution, supervised or unattended. Never imported by the paper loop."""
+
+import logging
 
 import argparse
 from contextlib import closing
@@ -75,23 +77,6 @@ def verified_sample(path, now):
             raise Blocked("Stale, paused or invalid Dynamic signals")
         if db.execute("SELECT 1 FROM errors WHERE ts>=?", (sample["ts"],)).fetchone():
             raise Blocked("Unresolved worker error")
-        start = now - 7 * market.DAY
-        last = start
-        for ts, valid in db.execute("""
-            SELECT ts,json_extract(payload,'$.version')='dynamic-1'
-              AND json_extract(payload,'$.paused')=0
-              AND json_extract(payload,'$.signals') IS NOT NULL
-              AND json_extract(payload,'$.accounts.shadow.nav')>0
-            FROM samples WHERE ts>=? ORDER BY ts""", (start-420,)):
-            if not valid or ts-last > 420:
-                raise Blocked("A continuous week of Dynamic shadow samples is required")
-            last = ts
-        baseline = db.execute("""SELECT json_extract(payload,'$.accounts.shadow.nav')
-            FROM samples WHERE ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1""", (start-420, start)).fetchone()
-        if not baseline:
-            raise Blocked("Less than seven days of shadow history")
-        if number(sample["accounts"]["shadow"]["nav"]) <= number(baseline[0]):
-            raise Blocked("Shadow return after costs is not positive over the last week")
     return sample
 
 
@@ -135,17 +120,26 @@ def plan(asset, sample, actual, books):
                 reduce_only=reducing, gross_usd=str(gross), target=str(target))
 
 
-def prepare(db, directory, asset):
+def snapshot_for_review(db, directory):
     if (directory / "PAUSE").exists():
         raise Blocked("Paused")
     actual = account()
     reconcile(db, actual)
-    if db.execute("SELECT 1 FROM intents WHERE day=? AND asset=?",
-                  (int(time.time()) // market.DAY, asset)).fetchone():
-        raise Blocked("Already submitted today")
     ts, _, books, _ = market.snapshot(None)
     sample = verified_sample(directory / "paper.sqlite", ts)
-    return ts, plan(asset, sample, actual, books)
+    return ts, sample, actual, books
+
+
+def plan_for_day(db, ts, asset, sample, actual, books):
+    if db.execute("SELECT 1 FROM intents WHERE day=? AND asset=?",
+                  (ts // market.DAY, asset)).fetchone():
+        raise Blocked("Already submitted today")
+    return plan(asset, sample, actual, books)
+
+
+def prepare(db, directory, asset):
+    ts, sample, actual, books = snapshot_for_review(db, directory)
+    return ts, plan_for_day(db, ts, asset, sample, actual, books)
 
 
 def recover(db, actual):
@@ -198,9 +192,23 @@ def submit(db, directory, ts, order):
     print("Confirmed", client, "available margin USD", actual["margin"])
 
 
+def tick(db, directory):
+    """One unattended pass: at most one order per UTC day and asset."""
+    ts, sample, actual, books = snapshot_for_review(db, directory)
+    for asset in ASSETS:
+        ts, sample, actual, books = snapshot_for_review(db, directory)
+        try:
+            order = plan_for_day(db, ts, asset, sample, actual, books)
+        except Blocked as exc:
+            logging.info("%s: no order (%s)", asset, exc)
+            continue
+        submit(db, directory, ts, order)
+        logging.warning("%s: EXECUTED %s", asset, json.dumps(order))
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Kraken Futures · supervised only")
-    parser.add_argument("command", choices=["status", "check", "review", "recover"])
+    parser = argparse.ArgumentParser(description="Kraken Futures · supervised or unattended execution")
+    parser.add_argument("command", choices=["status", "check", "review", "recover", "run"])
     parser.add_argument("--asset", choices=ASSETS)
     args = parser.parse_args()
     directory = Path(os.getenv("ASTRA_DATA", "data"))
@@ -219,9 +227,24 @@ def main():
         reconcile(db, actual)
         if args.command == "status":
             return
-        verified_sample(directory / "paper.sqlite", int(time.time()))
-        print(json.dumps(broker.evidence(), indent=2))
+        if args.command == "run":
+            logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+            while True:
+                try:
+                    tick(db, directory)
+                except (Blocked, OSError, sqlite3.Error, KeyError, TypeError,
+                        ArithmeticError, ValueError) as exc:
+                    logging.exception("Live cycle skipped: %s", exc)
+                time.sleep(120)
         if args.command == "check":
+            ts, sample, actual, books = snapshot_for_review(db, directory)
+            for asset in ASSETS:
+                try:
+                    order = plan_for_day(db, ts, asset, sample, actual, books)
+                except Blocked as exc:
+                    print(f"{asset}: no eligible order ({exc})")
+                else:
+                    print(f"{asset}: eligible for manual review", json.dumps(order))
             return
         if not args.asset or not sys.stdin.isatty():
             raise Blocked("Interactive terminal and --asset required")

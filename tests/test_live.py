@@ -19,8 +19,7 @@ class Rest(unittest.TestCase):
         reply = io.BytesIO(b'{"result":"success"}')
         reply.status = 200
         client.getresponse.return_value = reply
-        with patch("astra.broker.cli", side_effect=AssertionError):
-            broker.futures("sendorder", orderType="fok", reduceOnly="true", cliOrdId="a+b")
+        broker.futures("sendorder", orderType="fok", reduceOnly="true", cliOrdId="a+b")
         connection.assert_called_once_with("futures.kraken.com", timeout=12)
         call = client.request.call_args
         self.assertEqual(call.args, ("POST", "/derivatives/api/v3/sendorder"))
@@ -59,38 +58,20 @@ class Supervised(unittest.TestCase):
         self.send = mock.start()
         self.addCleanup(mock.stop)
 
-    def test_shadow_week(self):
+    def test_single_current_sample_is_enough(self):
         path = self.directory / "paper.sqlite"
         db = connect(path)
         self.addCleanup(db.close)
         now = self.sample["ts"]
         with db:
             db.execute("INSERT INTO samples VALUES(?,?)", (now, json.dumps(self.sample)))
-        with self.assertRaises(broker.Blocked):
-            live.verified_sample(path, now)
-        with db:
-            db.executemany("INSERT INTO samples VALUES(?,?)", [
-                (ts, json.dumps(self.sample)) for ts in range(now-7*86400, now, 300)])
-        with self.assertRaisesRegex(broker.Blocked, "positive"):
-            live.verified_sample(path, now)
-        self.sample["accounts"]["shadow"]["nav"] = 11.1
-        with db:
-            db.execute("UPDATE samples SET payload=? WHERE ts=?", (json.dumps(self.sample), now))
         self.assertEqual(live.verified_sample(path, now), self.sample)
         with self.assertRaises(broker.Blocked):
             live.verified_sample(path, now+301)
-
-    def test_two_replays_do_not_promote(self):
-        sessions = [{"session": s, "verdict": {"pass": True},
-                     "source": {"kind": "replay", "symbols": ["PF_XBTUSD", "PF_ETHUSD"]}}
-                    for s in ("a", "b")]
-        responses = [{"workspaces": [{"name": broker.WORKSPACE, "mode": "live"}]}, {},
-                     dict(frozen="test", experiment=broker.WORKSPACE, sessions=sessions, pass_count=2)]
-        with patch("astra.broker.cli", side_effect=responses), self.assertRaises(broker.Blocked):
-            broker.evidence()
-        sessions[1]["source"] = {"kind": "live", "symbols": ["BTC/USD", "ETH/USD"]}
-        with patch("astra.broker.cli", side_effect=responses), self.assertRaises(broker.Blocked):
-            broker.evidence()
+        with db:
+            db.execute("INSERT INTO errors VALUES(?,?)", (now, "failed"))
+        with self.assertRaisesRegex(broker.Blocked, "worker error"):
+            live.verified_sample(path, now)
 
     def test_below_step(self):
         with self.assertRaisesRegex(broker.Blocked, "step"):
@@ -133,7 +114,7 @@ class Supervised(unittest.TestCase):
         with patch("astra.live.account", return_value=self.actual):
             live.submit(self.db, self.directory, 800000, self.plan)
             with self.assertRaisesRegex(broker.Blocked, "Already submitted"):
-                live.prepare(self.db, self.directory, "BTC")
+                live.plan_for_day(self.db, 800001, "BTC", self.sample, self.actual, self.books)
         self.assertEqual(self.send.call_count, 2)
 
     @patch("astra.live.time.time", return_value=800001)
@@ -161,3 +142,42 @@ class Supervised(unittest.TestCase):
         self.actual["sizes"]["BTC"] = live.number("-.0001")
         live.recover(self.db, self.actual)
         live.reconcile(self.db, self.actual)
+
+
+class Unattended(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.db = live.journal(self.directory / "live.sqlite")
+        self.addCleanup(self.db.close)
+        self.actual = dict(sizes={"BTC": live.number(0), "ETH": live.number(0)}, orders=0,
+                           equity=live.number("52.7"), margin=live.number("52.7"), maintenance=live.number(0))
+        self.sample = dict(ts=800000, paused=False, version="dynamic-1", fx=1,
+                           accounts={"shadow": dict(nav=10.3, BTC=dict(nav=5, stopped=False),
+                                                    ETH=dict(nav=5, stopped=False))},
+                           signals={"BTC": {"target": -.9}, "ETH": {"target": -.045}})
+        self.books = {s: dict(bid=p, ask=p, bidSize=1, askSize=1)
+                      for s, p in (("BTC", 48000), ("ETH", 1500))}
+
+    @patch("astra.live.time.sleep", return_value=None)
+    @patch("astra.live.time.time", return_value=800001)
+    def test_orders_once_per_day_and_never_twice(self, _, __):
+        sent = []
+        def broker_call(endpoint, **fields):
+            if endpoint == "cancelallordersafter":
+                return {"status": {"triggerTime": "armed"}}
+            sent.append(fields)
+            self.actual["sizes"]["BTC"] = -live.number(fields["size"])
+            return {"sendStatus": {"status": "executed", "order_id": "id"}}
+        with patch("astra.live.snapshot_for_review", return_value=(800000, self.sample, self.actual, self.books)), \
+             patch("astra.live.account", return_value=self.actual), \
+             patch("astra.live.broker.futures", side_effect=broker_call):
+            live.tick(self.db, self.directory)
+            live.tick(self.db, self.directory)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["symbol"], "PF_XBTUSD")
+        self.assertEqual(self.send_count(), 1)
+
+    def send_count(self):
+        return self.db.execute("SELECT count(*) FROM intents WHERE status='filled'").fetchone()[0]

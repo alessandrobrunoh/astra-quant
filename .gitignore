@@ -5,3 +5,4 @@ live-state/
 *.zip
 *.sqlite*
 .env
+compose.local.yaml

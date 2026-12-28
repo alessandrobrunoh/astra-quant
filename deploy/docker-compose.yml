@@ -91,6 +91,34 @@ services:
       - traefik.http.middlewares.astra-dashboard-headers.headers.stsIncludeSubdomains=true
       - traefik.http.services.astra-dashboard.loadbalancer.server.port=8787
 
+  live:
+    <<: [*hardened, *image]
+    profiles: [live]
+    container_name: astra-quant-live
+    entrypoint: ["python", "-m", "astra.live", "run"]
+    user: "${OPERATOR_UID:-10001}:${OPERATOR_GID:-10001}"
+    environment:
+      HOME: /tmp
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev
+    volumes:
+      - ${PAPER_STORAGE:-paper}:/data:ro
+      - type: bind
+        source: ${KRAKEN_ENV_FILE:-../.env}
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../live-state
+        target: /app/live-state
+        bind:
+          create_host_path: false
+    labels:
+      traefik.enable: "false"
+    mem_limit: 256m
+    pids_limit: 32
+
   account-check:
     <<: [*hardened, *image]
     profiles: [account]
