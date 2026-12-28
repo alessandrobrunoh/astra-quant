@@ -45,7 +45,8 @@ def account():
 
 
 def journal(path):
-    db = sqlite3.connect(path)
+    # The Telegram poller answers commands from its own thread.
+    db = sqlite3.connect(path, check_same_thread=False)
     db.executescript("""CREATE TABLE IF NOT EXISTS intents(
         day INTEGER, asset TEXT, client TEXT UNIQUE, plan TEXT, status TEXT,
         exchange_id TEXT, PRIMARY KEY(day,asset));

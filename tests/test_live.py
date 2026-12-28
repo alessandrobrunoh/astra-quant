@@ -230,3 +230,16 @@ class Commands(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 thread.call_args.kwargs["target"]()
         self.assertEqual(sent, [("sendMessage", {"chat_id": 5, "text": "answer"})])
+
+
+class ThreadedJournal(unittest.TestCase):
+    def test_commands_run_from_another_thread(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = live.journal(Path(tmp.name) / "live.sqlite")
+        self.addCleanup(db.close)
+        result = []
+        thread = threading.Thread(target=lambda: result.append(live.report(db, Path(tmp.name), {}, "/ordini")))
+        thread.start()
+        thread.join()
+        self.assertIn("Nessun ordine", result[0])
