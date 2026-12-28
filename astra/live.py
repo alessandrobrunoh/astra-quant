@@ -13,14 +13,11 @@ import uuid
 
 import psycopg
 
-from . import ASSETS, STEPS, broker, market, notify, store, telegram
+from . import ASSETS, BTC, STEPS, VERSION, broker, market, notify, store, telegram
 from .broker import Blocked
+from .strategy import btc_change, exit_distances
 
-# Assets with real orders; equity is split equally between them. The paper ledgers keep both.
-TRADED = ("BTC",)
-# Exits resting on Kraken, in daily volatilities (20-day sigma) from the average entry price.
-STOP_SIGMAS, TAKE_SIGMAS = Decimal(4), Decimal(6)
-STOP_MIN, STOP_MAX, TAKE_MAX = Decimal("0.05"), Decimal("0.12"), Decimal("0.5")
+TRADED = (BTC,)
 MAINTENANCE = Decimal("0.05")  # of notional; observed on PF_XBTUSD
 DEFAULT_SIGMA = Decimal("0.03")  # only when no paper sample is readable
 # kind: client ID prefix, type sent, types reported by openorders, label
@@ -182,14 +179,13 @@ def latest_sigma(db, asset):
 
 def wanted_exits(asset, held, entry, sigma, leverage=0):
     """Closing side, full size and trigger prices for the current position."""
-    stop = min(STOP_MAX, max(STOP_MIN, STOP_SIGMAS * sigma))
+    stop, take = exit_distances(sigma)
     if leverage:
         # Isolated margin: exit within 80% of the way to liquidation.
         room = 1 / leverage - MAINTENANCE
         if room <= 0:
             raise Blocked(f"{asset} leverage {leverage}x leaves no room for a stop")
         stop = min(stop, room * Decimal("0.8"))
-    take = min(TAKE_MAX, TAKE_SIGMAS * sigma)
     sign, tick = (1 if held > 0 else -1), TICKS[asset]
     prices = {kind: (entry * factor / tick).quantize(Decimal(1), ROUND_HALF_UP) * tick
               for kind, factor in (("stop", 1 - sign * stop), ("take", 1 + sign * take))}
@@ -263,8 +259,8 @@ def verified_sample(db, now):
     sample = json.loads(row[0])
     if (sample["paused"] or not sample["signals"] or not 0 <= now - sample["ts"] <= 300
             or sample["ts"] // market.DAY != now // market.DAY
-            or sample["version"] != "dynamic-1"):
-        raise Blocked("Stale, paused or invalid Dynamic signals")
+            or sample["version"] != VERSION):
+        raise Blocked(f"Stale, paused or invalid {VERSION} signals")
     if db.execute("SELECT 1 FROM errors WHERE ts>=%s", (sample["ts"],)).fetchone():
         raise Blocked("Unresolved worker error")
     return sample
@@ -272,9 +268,10 @@ def verified_sample(db, now):
 
 def plan(asset, sample, actual, books):
     """Track actual quantities, never copy a simulated order or use buying power."""
-    shadow = sample["accounts"]["shadow"]
-    if shadow[asset]["stopped"]:
-        raise Blocked("Shadow ledger stopped")
+    if asset != BTC:
+        raise Blocked(f"{VERSION} trades BTC only")
+    if sample["account"]["stopped"]:
+        raise Blocked("Paper ledger stopped")
     book = books[asset]
     mid = (number(book["ask"]) + number(book["bid"])) / 2
     held = actual["sizes"][asset]
@@ -285,19 +282,7 @@ def plan(asset, sample, actual, books):
     # Free margin falls as positions open; don't use it as the equity base.
     # It independently gates any increase, without using leveraged buying power.
     equity = max(Decimal(0), number(actual["equity"]))
-    budget = equity / len(TRADED)
-    lots = (budget * target / mid - held) / step
-    # Nearest contract step; round toward zero if that would breach the asset budget.
-    delta = int(lots.quantize(Decimal(1), ROUND_HALF_UP)) * step
-    if abs(held + delta) * number(book["ask"]) > budget:
-        delta = int(lots) * step
-    # Operator's choice: always hold at least one step in the signal's direction,
-    # even when Dynamic asks for less than half of one.
-    if target and held + delta == 0 and step * number(book["ask"]) <= budget:
-        delta = step.copy_sign(target) - held
-    if held * delta < 0:
-        # A reversal must first flatten. Never open the opposite side in the same decision.
-        delta = max(-abs(held), min(abs(held), delta))
+    delta = btc_change(equity, target, mid, number(book["ask"]), held)
     if not delta:
         raise Blocked("No executable change at the contract step")
     after = held + delta
@@ -307,9 +292,8 @@ def plan(asset, sample, actual, books):
     if abs(delta) > number(book[side+"Size"]):
         raise Blocked("Insufficient displayed size")
     gross = sum(abs(after if s == asset else actual["sizes"][s]) * number(books[s]["ask"])
-                for s in ASSETS)
+                for s in ASSETS if s == asset or actual["sizes"][s])
     if not reducing and (gross > equity
-                         or abs(after) * number(book["ask"]) > budget
                          or actual["margin"] < abs(delta)*price*Decimal("1.001")
                          or actual["maintenance"] >= actual["equity"] * Decimal(".7")):
         raise Blocked("Margin, maintenance or gross exposure limit")
@@ -323,7 +307,8 @@ def snapshot_for_review(db):
         raise Blocked("Paused")
     actual = account()
     reconcile(db, actual)
-    ts, _, books, _ = market.snapshot(None)
+    # Include any unrelated ETH position in gross exposure, never in the trade list.
+    ts, _, books, _ = market.snapshot(None, assets=ASSETS if actual["sizes"]["ETH"] else TRADED)
     sample = verified_sample(db, ts)
     return ts, sample, actual, books
 
@@ -349,15 +334,16 @@ def report(db, actual, command):
                          for ts, k, m in db.execute(
             "SELECT ts,kind,message FROM events WHERE kind=%s ORDER BY ts DESC LIMIT %s", (kind, n)))
     if command in ("/start", "/help", "/aiuto"):
-        return ("/status  conto e posizioni reali\n/segnali  cosa dice Dynamic ora\n"
+        return (f"{VERSION} · BTC\n/status  conto e posizioni reali\n/segnali  segnale del giorno\n"
                 "/ordini  ultimi ordini reali\n/errori  ultimi errori e salti\n"
-                "/paper  andamento simulato\n/pausa  blocca nuovi ordini\n/riprendi  sblocca\n"
+                "/paper  andamento simulato\n"
+                "/pausa  blocca nuovi ordini\n/riprendi  sblocca\n"
                 "/help  questo elenco")
     if command == "/status":
         p = ", ".join(f"{s} {a:+}" for s, a in actual["sizes"].items())
         stops = ", ".join(f"{o['symbol']} {o['orderType']} {o['unfilledSize']} @ {o['stopPrice']}"
                           for o in actual.get("stops", [])) or "nessuno"
-        return (f"*Conto Kraken Futures*\nMargine libero: {actual['margin']:.2f} USD\n"
+        return (f"{VERSION} · Kraken Futures LIVE\nMargine libero: {actual['margin']:.2f} USD\n"
                 f"Patrimonio: {actual['equity']:.2f} USD\nManutenzione: {actual['maintenance']:.2f} USD\n"
                 f"Ordini aperti: {actual['orders']}\nPosizioni: {p}\nUscite su Kraken: {stops}\n"
                 f"Stato: {'IN PAUSA' if paused(db) else 'ATTIVO'}")
@@ -382,12 +368,13 @@ def report(db, actual, command):
     if command == "/errori":
         return log("error", 15) or "Nessun errore registrato."
     if command == "/paper":
-        ts, sample, _, _ = snapshot_for_review(db)
-        out = [f"Simulazione (ultimo campione {int(time.time())-sample['ts']}s fa):"]
-        for name, a in sample["accounts"].items():
-            out.append(f"{name}: {a['nav']:.2f} EUR ({a['nav']/a.get('initial', 100 if name != 'shadow' else 10.3)-1:+.2%}) "
-                       f"DD {a['dd']:.2%} | " + ", ".join(f"{s} {a[s]['lots']}" for s in ASSETS))
-        return "\n".join(out)
+        sample = verified_sample(db, int(time.time()))
+        a = sample["account"]
+        stop, take = (f"{a[k]:.2f}" if a[k] is not None else "—" for k in ("stop", "take"))
+        return (f"{VERSION} · simulazione BTC\n"
+                f"{a['initial']:.2f} → {a['nav']:.2f} EUR ({a['nav']/a['initial']-1:+.2%})\n"
+                f"DD {a['dd']:.2%} | posizione {a['lots'] * STEPS[BTC]:+.4f} BTC\n"
+                f"Stop USD: {stop} | Take profit USD: {take}")
     if command == "/pausa":
         store.pause(db, "live", True)
         return "Pausa attiva dal prossimo ciclo. Le posizioni restano aperte."
@@ -463,7 +450,6 @@ def event(db, kind, message):
 
 def tick(db):
     """One unattended pass: at most one order per UTC day and asset."""
-    ts, sample, actual, books = snapshot_for_review(db)
     for asset in TRADED:
         ts, sample, actual, books = snapshot_for_review(db)
         try:
@@ -499,11 +485,11 @@ def cycle(db):
 def answer(command):
     # The Telegram thread must not share a connection with a transaction in progress.
     with closing(store.connect(create=False)) as db:
-        return report(db, account(), command)
+        return report(db, account() if command == "/status" else {}, command)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Kraken Futures · supervised or unattended execution")
+    parser = argparse.ArgumentParser(description=f"{VERSION} · Kraken Futures")
     parser.add_argument("command", choices=["status", "check", "review", "recover", "run"])
     parser.add_argument("--asset", choices=TRADED)
     args = parser.parse_args()
@@ -524,7 +510,7 @@ def main():
             return
         if args.command == "run":
             logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-            notify.send(f"{notify.NAME} avviato in _LIVE_ automatico\nMargine: {actual['margin']:.2f} USD\nScrivi /help per i comandi.")
+            notify.send(f"{notify.NAME} {VERSION} avviato in LIVE automatico\nMargine: {actual['margin']:.2f} USD\nScrivi /help per i comandi.")
             telegram.start(answer)
             while True:
                 cycle(db)

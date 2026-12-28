@@ -7,7 +7,7 @@ from urllib.request import Request, urlopen
 
 import pandas as pd
 
-from . import ASSETS, STEPS
+from . import BTC, STEPS
 
 FUTURES = "https://futures.kraken.com/derivatives/api/v3/"
 SYMBOL = {"BTC": "PF_XBTUSD", "ETH": "PF_ETHUSD"}
@@ -35,11 +35,12 @@ def validate_book(bid, ask):
         raise ValueError("Invalid quote or spread above 20 bps")
 
 
-def snapshot(since, cached=None):
+def snapshot(since, cached=None, assets=(BTC,)):
     instruments = {x["symbol"]: x for x in get(FUTURES + "instruments")["instruments"]}
     hour = int(time.time()) // 3600 * 3600
     rates = {}
-    for asset, symbol in SYMBOL.items():
+    for asset in assets:
+        symbol = SYMBOL[asset]
         spec = instruments[symbol]
         if (not spec["tradeable"] or spec["suspended"] or spec["postOnly"]
                 or spec["contractSize"] != 1 or spec["type"] != "flexible_futures"
@@ -63,7 +64,8 @@ def snapshot(since, cached=None):
     if now - start > 20 or abs(pd.Timestamp(tickers["serverTime"]).timestamp() - now) > 30:
         raise ValueError("Stale snapshot")
     books = {}
-    for asset, symbol in SYMBOL.items():
+    for asset in assets:
+        symbol = SYMBOL[asset]
         tick = next(x for x in tickers["tickers"] if x["symbol"] == symbol)
         validate_book(tick["bid"], tick["ask"])
         if tick["suspended"] or tick["postOnly"]:

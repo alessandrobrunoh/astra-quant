@@ -5,8 +5,7 @@ import psycopg
 SCHEMA = """
     CREATE TABLE IF NOT EXISTS candles(asset TEXT, ts BIGINT, row TEXT, PRIMARY KEY(asset,ts));
     CREATE TABLE IF NOT EXISTS signals(day BIGINT PRIMARY KEY, payload TEXT);
-    CREATE TABLE IF NOT EXISTS decisions(day BIGINT, capital TEXT, asset TEXT,
-        ts BIGINT, payload TEXT, PRIMARY KEY(day,capital,asset));
+    CREATE TABLE IF NOT EXISTS paper_events(ts BIGINT PRIMARY KEY, payload TEXT);
     CREATE TABLE IF NOT EXISTS samples(ts BIGINT PRIMARY KEY, payload TEXT);
     CREATE TABLE IF NOT EXISTS closes(day BIGINT PRIMARY KEY, ts BIGINT, payload TEXT);
     CREATE TABLE IF NOT EXISTS errors(id BIGSERIAL PRIMARY KEY, ts BIGINT, message TEXT);

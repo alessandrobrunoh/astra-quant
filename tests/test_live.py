@@ -44,10 +44,8 @@ class Supervised(unittest.TestCase):
         self.db = connect(self)
         self.actual = dict(sizes={"BTC": 0, "ETH": 0}, orders=0,
                            equity=live.number("5.5"), margin=live.number("5.5"), maintenance=0)
-        self.sample = dict(ts=800000, paused=False, version="dynamic-1", fx=1,
-                           accounts={"shadow": dict(nav=11, BTC=dict(nav=5.5, stopped=False),
-                                                    ETH=dict(nav=5.5, stopped=False))},
-                           signals={"BTC": {"target": -.9}, "ETH": {"target": -.045}})
+        self.sample = dict(ts=800000, paused=False, version="V10-final", fx=1,
+                           account=dict(nav=500, stopped=False), signals={"BTC": {"target": -.9}})
         self.books = {s: dict(bid=p, ask=p, bidSize=1, askSize=1)
                       for s, p in (("BTC", 48000), ("ETH", 1500))}
         self.plan = live.plan("BTC", self.sample, self.actual, self.books)
@@ -66,12 +64,28 @@ class Supervised(unittest.TestCase):
         with self.assertRaisesRegex(broker.Blocked, "worker error"):
             live.verified_sample(db, now)
 
+    def test_paper_report_uses_final_sample_without_calling_kraken(self):
+        now = int(time.time())
+        self.sample.update(ts=now, version="legacy")
+        self.db.execute("INSERT INTO samples VALUES(%s,%s)", (now, json.dumps(self.sample)))
+        with self.assertRaisesRegex(broker.Blocked, "V10-final"):
+            live.verified_sample(self.db, now)
+        self.sample["version"] = "V10-final"
+        self.sample["account"].update(initial=500, lots=-5, dd=0, stop=54179, take=38580)
+        self.db.execute("UPDATE samples SET payload=%s", (json.dumps(self.sample),))
+        with patch("astra.live.time.time", return_value=now):
+            text = live.report(self.db, {}, "/paper")
+        self.assertIn("V10-final", text)
+        self.assertIn("-0.0005 BTC", text)
+        self.assertIn("54179.00", text)
+        self.send.assert_not_called()
+
     def test_one_step_beyond_budget_is_never_opened(self):
         self.actual.update(equity=live.number(1), margin=live.number(1))
         with self.assertRaisesRegex(broker.Blocked, "step"):
-            live.plan("ETH", self.sample, self.actual, self.books)
+            live.plan("BTC", self.sample, self.actual, self.books)
 
-    def test_live_sizes_from_real_equity_not_shadow(self):
+    def test_live_sizes_from_real_equity_not_paper(self):
         self.actual.update(equity=live.number("26.35"), margin=live.number("26.35"))
         order = live.plan("BTC", self.sample, self.actual, self.books)
         self.assertEqual(live.number(order["size"]), live.number(".0005"))
@@ -81,8 +95,8 @@ class Supervised(unittest.TestCase):
         def size(asset, target):
             self.sample["signals"][asset]["target"] = target
             return live.number(live.plan(asset, self.sample, self.actual, self.books)["after"])
-        self.assertEqual(size("ETH", -.045), live.number("-.001"))  # 0.79 lots
-        self.assertEqual(size("ETH", .045), live.number(".001"))
+        with self.assertRaisesRegex(broker.Blocked, "BTC only"):
+            live.plan("ETH", self.sample, self.actual, self.books)
         self.assertEqual(size("BTC", -.045), live.number("-.0001"))  # 0.25 lots: minimum one
         self.assertEqual(size("BTC", .045), live.number(".0001"))
         self.actual["sizes"]["BTC"] = live.number(".0001")
@@ -92,8 +106,9 @@ class Supervised(unittest.TestCase):
         self.actual["sizes"]["BTC"] = live.number(0)
         with self.assertRaisesRegex(broker.Blocked, "step"):
             size("BTC", 0)
-        # 17.57 lots would round to 18 and exceed the budget: keep 17.
-        self.assertEqual(size("ETH", 1), live.number(".017"))
+        # 5.52 lots would round to 6 and exceed equity: keep 5.
+        self.actual.update(equity=live.number("26.5"), margin=live.number("26.5"))
+        self.assertEqual(size("BTC", 1), live.number(".0005"))
 
     def test_free_margin_still_blocks_increase(self):
         self.actual.update(equity=live.number("26.35"), margin=live.number("3"))
@@ -162,10 +177,8 @@ class Unattended(unittest.TestCase):
         self.db = connect(self)
         self.actual = dict(sizes={"BTC": live.number(0), "ETH": live.number(0)}, orders=0,
                            equity=live.number("52.7"), margin=live.number("52.7"), maintenance=live.number(0))
-        self.sample = dict(ts=800000, paused=False, version="dynamic-1", fx=1,
-                           accounts={"shadow": dict(nav=10.3, BTC=dict(nav=5, stopped=False),
-                                                    ETH=dict(nav=5, stopped=False))},
-                           signals={"BTC": {"target": -.9}, "ETH": {"target": -.045}})
+        self.sample = dict(ts=800000, paused=False, version="V10-final", fx=1,
+                           account=dict(nav=500, stopped=False), signals={"BTC": {"target": -.9}})
         self.books = {s: dict(bid=p, ask=p, bidSize=1, askSize=1)
                       for s, p in (("BTC", 48000), ("ETH", 1500))}
 
@@ -454,18 +467,24 @@ class Commands(unittest.TestCase):
             self.assertIn("Nessun ordine", live.report(db, actual, "/ordini"))
         self.assertIsNone(live.report(db, actual, "/ignota"))
         sent = []
-        inbox = [{"update_id": 1, "message": {"chat": {"id": 5}, "text": "/help"}}]
+        inbox = [{"update_id": i, "message": {"chat": {"id": chat, "type": kind},
+                                              "from": {"id": sender}, "text": cmd}}
+                 for i, (chat, sender, kind, cmd) in enumerate([
+                     (8, 8, "private", "/status"), (5, 8, "private", "/riprendi"),
+                     (5, 5, "group", "/pausa"), (5, 5, "private", "/help")], 1)]
+        commands = []
         def fake_api(token, method, **payload):
             if method == "getUpdates":
                 if not inbox:
                     raise KeyboardInterrupt
-                return {"ok": True, "result": [inbox.pop()]}
+                return {"ok": True, "result": [inbox.pop(0)]}
             sent.append((method, payload))
             return {"ok": True}
         with patch("astra.telegram.api", side_effect=fake_api), patch.object(threading, "Thread") as thread:
-            telegram.poll("tok", lambda c: "answer")
+            telegram.poll("tok", "5", lambda c: commands.append(c) or "answer")
             with self.assertRaises(KeyboardInterrupt):
                 thread.call_args.kwargs["target"]()
+        self.assertEqual(commands, ["/help"])
         self.assertEqual(sent, [("sendMessage", {"chat_id": 5, "text": "answer"})])
 
 

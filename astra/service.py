@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timezone
 from zipfile import ZipFile
 
-from . import ASSETS, CAPITALS, SHADOW_USD, STEPS, market, store
+from . import ASSETS, BTC, PAPER_EUR, STEPS, VERSION, market, store
 from .accounting import hourly_cost, mark
 from .replay import seed
 from .strategy import signals
@@ -44,7 +44,9 @@ def daily(db, day, archive):
 
 def latest(db):
     row = db.execute("SELECT payload FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
-    return json.loads(row[0]) if row else {}
+    state = json.loads(row[0]) if row else {}
+    # Do not splice a previous multi-asset portfolio into the BTC-only curve.
+    return state if state.get("version") == VERSION else {}
 
 
 def record(db, previous, quote, targets, fee, paused):
@@ -53,51 +55,40 @@ def record(db, previous, quote, targets, fee, paused):
     since = previous.get("ts", now)
     if previous and now <= since:
         raise ValueError("Non-increasing clock")
-    state = dict(ts=now, fx=fx, books=books, fee=fee, paused=paused,
-                 version="dynamic-1", signals=targets, accounts={})
+    state = dict(ts=now, fx=fx, fee=fee, paused=paused, version=VERSION,
+                 signals={BTC: targets[BTC]} if targets else None)
     hour = now // 3600 * 3600
     # Retry late publications without permanently blocking on small historical holes.
-    state["estimated_zero_hours"] = {}
-    for asset in ASSETS:
-        missing = [h for h in range(since // 3600 * 3600, hour - 3600, 3600)
-                   if h not in rates[asset]]
-        if missing:
-            if len(missing) > 4:
-                raise ValueError(f"{asset}: excessive funding gap, manual review required")
-            logging.warning("%s: estimating missing funding at zero for %s", asset, missing)
-            state["estimated_zero_hours"][asset] = missing
-            rates[asset].update(dict.fromkeys(missing, 0.))
-    costs = {s: hourly_cost(rates[s], since, now) for s in ASSETS}
-    if all(hour in rates[s] for s in ASSETS):
-        state["rates"] = {"hour": hour, **{s: rates[s][hour] for s in ASSETS}}
+    funding = dict(rates[BTC])
+    missing = [h for h in range(since // 3600 * 3600, hour - 3600, 3600) if h not in funding]
+    if len(missing) > 4:
+        raise ValueError("BTC: excessive funding gap, manual review required")
+    if missing:
+        logging.warning("BTC: estimating missing funding at zero for %s", missing)
+        funding.update(dict.fromkeys(missing, 0.))
+    state["estimated_zero_hours"] = missing
+    if hour in funding:
+        state["rates"] = {"hour": hour, BTC: funding[hour]}
+    old = previous.get("account", {})
+    signal = targets[BTC] if targets and not paused else None
+    account = mark(PAPER_EUR * fx, old, books[BTC], hourly_cost(funding, since, now), signal, day, fee)
+    nav = account["equity"] / fx
+    peak = max(old.get("peak", PAPER_EUR), nav)
+    account.update(initial=PAPER_EUR, nav=nav, peak=peak, dd=nav / peak - 1,
+                   worst=min(old.get("worst", 0), nav / peak - 1),
+                   funding_total=old.get("funding_total", 0) + account["funding"] / fx,
+                   funding_since=old.get("funding_since", since),
+                   estimated=old.get("estimated", False) or bool(missing))
+    state["account"] = account
     with db.transaction():
         if since < day:
             db.execute("INSERT INTO closes VALUES(%s,%s,%s)",
-                       (since // market.DAY * market.DAY, since,
-                        encode({k: a["nav"] for k, a in previous["accounts"].items()})))
-        budgets = {str(n): n for n in CAPITALS}
-        budgets["shadow"] = previous.get("accounts", {}).get("shadow", {}).get("initial", SHADOW_USD / fx)
-        for name, capital in budgets.items():
-            old = previous.get("accounts", {}).get(name, {})
-            account = {"initial": capital}
-            for asset in ASSETS:
-                key = (day, name, asset)
-                done = db.execute("SELECT 1 FROM decisions WHERE day=%s AND capital=%s AND asset=%s", key).fetchone()
-                decide = not done and not paused and targets is not None
-                target = targets[asset]["target"] if decide else None
-                leg = mark(capital, asset, old.get(asset, {}), books[asset], fx, costs[asset], target, fee)
-                prior = old.get(asset, {})
-                leg["funding_total"] = prior.get("funding_total", 0) + leg["funding"]
-                leg["funding_since"] = prior.get("funding_since", since)
-                leg["estimated"] = prior.get("estimated", False) or asset in state["estimated_zero_hours"]
-                account[asset] = leg
-                if decide:
-                    db.execute("INSERT INTO decisions VALUES(%s,%s,%s,%s,%s)", (*key, now, encode(leg)))
-            nav = sum(account[s]["nav"] for s in ASSETS)
-            peak = max(old.get("peak", capital), nav)
-            account.update(nav=nav, peak=peak, dd=nav / peak - 1,
-                           worst=min(old.get("worst", 0), nav / peak - 1))
-            state["accounts"][name] = account
+                       (since // market.DAY * market.DAY, since, encode({VERSION: old["nav"]})))
+        if account["reason"] not in ("monitor", "insolvent"):
+            # A stop or take may follow the daily rebalance on the same UTC day.
+            event = {k: account[k] for k in ("before", "lots", "fill", "reason")}
+            event.update(commission=account["commission"] / fx, spread=account["spread"] / fx)
+            db.execute("INSERT INTO paper_events VALUES(%s,%s)", (now, encode(event)))
         db.execute("INSERT INTO samples VALUES(%s,%s)", (now, encode(state)))
     return state
 
@@ -129,30 +120,25 @@ def status(db):
         print("PAPER | no samples")
         return False
     ts = state["ts"]
-    print("PAPER | V10 Dynamic |", utc(ts), "PAUSED" if state["paused"] else "MONITORING")
+    print(f"PAPER | {VERSION} |", utc(ts), "PAUSED" if state["paused"] else "MONITORING")
     print("Next UTC boundary:", utc((ts // market.DAY + 1) * market.DAY))
     closes = [json.loads(row[0]) for row in db.execute("SELECT payload FROM closes ORDER BY day")]
-    for key, a in state["accounts"].items():
-        initial = a["initial"] if "initial" in a else int(key)
-        points = [initial] + [c[key] for c in closes if key in c]
-        peak, worst = points[0], 0.
-        for value in points:
-            peak = max(peak, value)
-            worst = min(worst, value / peak - 1)
-        recent = points[-59:] + [a["nav"]]
-        low, high = min(recent), max(recent)
-        graph = "".join("▁▂▃▄▅▆▇█"[round(7 * (v-low) / (high-low or 1))] for v in recent)
-        exposure = {s: a[s]["lots"] * STEPS[s] * a[s]["mid"] / state["fx"] for s in ASSETS}
-        label = f"Shadow USD {SHADOW_USD} → EUR" if key == "shadow" else f"EUR {key}"
-        print(f"{label}: {a['nav']:.2f} ({a['nav']/initial-1:+.2%}) peak {a['peak']:.2f} "
-              f"DD {a['dd']:.2%} worst {a['worst']:.2%} gross {sum(map(abs,exposure.values())):.2f} "
-              f"net {sum(exposure.values()):+.2f}")
-        print(f"  Daily worst DD {worst:.2%} | closes + current {graph}")
-        for s in ASSETS:
-            leg = a[s]
-            weight = exposure[s] / leg["nav"] if leg["nav"] > 0 else float("nan")
-            target = state["signals"][s]["target"] if state["signals"] else float("nan")
-            print(f"  {s}: {leg['lots']} lots | target {target:+.2%} actual {weight:+.2%} | {leg['reason']}")
+    a = state["account"]
+    points = [a["initial"]] + [c[VERSION] for c in closes if VERSION in c]
+    peak, worst = points[0], 0.
+    for value in points:
+        peak = max(peak, value)
+        worst = min(worst, value / peak - 1)
+    recent = points[-59:] + [a["nav"]]
+    low, high = min(recent), max(recent)
+    graph = "".join("▁▂▃▄▅▆▇█"[round(7 * (v-low) / (high-low or 1))] for v in recent)
+    exposure = a["lots"] * STEPS[BTC] * a["mid"] / state["fx"]
+    print(f"EUR {a['nav']:.2f} ({a['nav']/a['initial']-1:+.2%}) peak {a['peak']:.2f} "
+          f"DD {a['dd']:.2%} worst {a['worst']:.2%} gross {abs(exposure):.2f} net {exposure:+.2f}")
+    print(f"  Daily worst DD {worst:.2%} | closes + current {graph}")
+    weight = exposure / a["nav"] if a["nav"] > 0 else float("nan")
+    target = state["signals"][BTC]["target"] if state["signals"] else float("nan")
+    print(f"  BTC: {a['lots']} lots | target {target:+.2%} actual {weight:+.2%} | {a['reason']}")
     return (0 <= time.time() - ts < 420 and state["signals"] is not None
             and not (error and error[0] >= ts)
-            and not any(a[s]["stopped"] for a in state["accounts"].values() for s in ASSETS))
+            and not a["stopped"])

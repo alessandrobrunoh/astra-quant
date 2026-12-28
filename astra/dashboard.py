@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 
 import psycopg
 
-from . import ASSETS, CAPITALS, SHADOW_USD, STEPS, store
+from . import BTC, STEPS, VERSION, store
 
 # Hosts allowed to serve the page; a reverse proxy forwards the public hostname.
 HOSTS = tuple(h.strip() for h in os.getenv("DASHBOARD_HOSTS", "127.0.0.1,localhost").split(",") if h.strip())
@@ -22,7 +22,7 @@ PAGE = Path(__file__).with_name("dashboard.html").read_bytes()
 DAY = 86400
 
 
-def report(db, capital, period, page):
+def report(db, period, page):
     """One consistent, read-only snapshot."""
     db.read_only = True
     db.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
@@ -32,37 +32,35 @@ def report(db, capital, period, page):
         if not row:
             return {"error": error}
         state = json.loads(row[0])
-        key = str(capital)
-        if key not in state["accounts"]:
+        if state.get("version") != VERSION:
             return {"error": error}
         now = state["ts"]
         start = now - period * DAY if period else 0
-        account = state["accounts"][key]
+        account = state["account"]
         if period == 1:
             points = list(db.execute(
-                "SELECT ts,nav FROM (SELECT ts,(payload::json->'accounts'->%s->>'nav')::float8 AS nav "
-                "FROM samples WHERE ts>=%s) s WHERE nav IS NOT NULL ORDER BY ts", (key, start)))
+                "SELECT ts,(payload::json->'account'->>'nav')::float8 FROM samples "
+                "WHERE ts>=%s AND payload::json->>'version'=%s ORDER BY ts", (start, VERSION)))
         else:
             points = [(ts, nav) for ts, payload in db.execute(
                 "SELECT ts,payload FROM closes WHERE ts>=%s ORDER BY ts", (start,))
-                if (nav := json.loads(payload).get(key)) is not None]
+                if (nav := json.loads(payload).get(VERSION)) is not None]
             points.append((now, account["nav"]))
         decisions = db.execute(
-            "SELECT ts,asset,payload FROM decisions WHERE capital=%s ORDER BY day DESC,asset LIMIT 21 OFFSET %s",
-            (key, page * 20)).fetchall()
+            "SELECT ts,payload FROM paper_events ORDER BY ts DESC LIMIT 21 OFFSET %s",
+            (page * 20,)).fetchall()
         totals = db.execute("""
             SELECT sum((payload::json->>'commission')::float8),sum((payload::json->>'spread')::float8)
-            FROM decisions WHERE capital=%s""", (key,)).fetchone()
-        return dict(ts=now, paused=state["paused"], fx=state["fx"], steps=STEPS,
-                    initial=account.get("initial", capital), shadow_usd=SHADOW_USD,
+            FROM paper_events""").fetchone()
+        return dict(ts=now, paused=state["paused"], fx=state["fx"], step=STEPS[BTC],
+                    initial=account["initial"], version=VERSION,
                     error=error if error and error[0] >= now else None,
                     account=account, signals=state["signals"], points=points,
                     commission=totals[0] or 0, spread=totals[1] or 0,
-                    funding=sum(account[s].get("funding_total", account[s]["funding"]) for s in ASSETS),
-                    funding_since=account["BTC"].get("funding_since", now),
-                    estimated=any(account[s].get("estimated", False) for s in ASSETS),
+                    funding=account["funding_total"], funding_since=account["funding_since"],
+                    estimated=account["estimated"],
                     more=len(decisions) > 20,
-                    decisions=[[ts, asset, json.loads(value)] for ts, asset, value in decisions[:20]])
+                    decisions=[[ts, json.loads(value)] for ts, value in decisions[:20]])
 
 
 _cache = {}
@@ -105,12 +103,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/benchmarks":
                 return self.reply(json.dumps(benchmarks()).encode())
             parts = self.path.split("/")
-            if len(parts) == 5 and parts[1] == "report":
-                capital = parts[2] if parts[2] == "shadow" else int(parts[2])
-                period, page = map(int, parts[3:])
-                if capital in (*CAPITALS, "shadow") and period in (1, 7, 30, 365, 0) and 0 <= page <= 100000:
+            if len(parts) == 4 and parts[1] == "report":
+                period, page = map(int, parts[2:])
+                if period in (1, 7, 30, 365, 0) and 0 <= page <= 100000:
                     with closing(store.connect(create=False)) as db:
-                        body = json.dumps(report(db, capital, period, page)).encode()
+                        body = json.dumps(report(db, period, page)).encode()
                     return self.reply(body)
         except ValueError:
             return self.send_error(400)

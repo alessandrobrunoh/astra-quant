@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Astra Quant · Dynamic</title>
+<title>Astra Quant · V10-final</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#101722;color:#edf3fa;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
@@ -15,9 +15,9 @@ h1{font-size:28px;letter-spacing:-1px;margin:24px 0}
 h2{font-size:17px;margin:0;font-weight:600}
 small,th,#stamp,.muted{color:#a7b9cd;font-size:13px;font-weight:400}
 nav{gap:4px}
-button,select{color:inherit;background:#233146;border:1px solid transparent;border-radius:6px;min-height:38px;padding:6px 12px;font:inherit;cursor:pointer}
+button{color:inherit;background:#233146;border:1px solid transparent;border-radius:6px;min-height:38px;padding:6px 12px;font:inherit;cursor:pointer}
 button[aria-pressed=true]{color:#102431;background:#80e5d1}
-button:hover,select:hover{border-color:#80e5d1}
+button:hover{border-color:#80e5d1}
 button:disabled{opacity:.42;cursor:default}
 section,aside{background:#172231;border:1px solid #2b3a4d;border-radius:12px;padding:20px;margin-bottom:16px;min-width:0}
 .layout{display:grid;grid-template-columns: minmax(0,2.4fr) minmax(285px,1fr);gap:16px}
@@ -44,8 +44,7 @@ footer{padding:0 0 28px}
 </style>
 <header><div><strong>✧ Astra Quant</strong> &nbsp; <mark>PAPER</mark></div><div id="stamp">Connecting…</div></header>
 <main>
-<div class="row"><h1>V10 Dynamic</h1>
-<label>Starting capital &nbsp;<select id="capital"><option value="shadow" selected>Shadow USD</option><option value="100">€100</option><option value="250">€250</option><option value="500">€500</option></select></label></div>
+<div class="row"><h1>V10-final · BTC</h1><span id="capital"></span></div>
 <div id="warning" role="status"></div>
 <div id="content" hidden>
 <div class="layout">
@@ -59,9 +58,9 @@ footer{padding:0 0 28px}
 </section>
 <aside><h2>Exposure &amp; costs</h2><dl id="costs"></dl><p class="muted" id="funding"></p></aside>
 </div>
-<section><div class="row"><h2>Positions &amp; signals</h2><small>Weights per asset ledger · UTC daily target</small></div>
+<section><div class="row"><h2>BTC position &amp; signal</h2><small>Daily target · UTC</small></div>
 <div class="scroll" tabindex="0" role="region" aria-label="Positions"><table>
-<thead><tr><th>Market</th><th>Mid USD</th><th>Units</th><th>Target</th><th>Actual</th><th>A</th><th>B</th><th>P</th><th>Momentum</th><th>V</th><th>Boost</th></tr></thead>
+<thead><tr><th>Mid USD</th><th>Units</th><th>Stop USD</th><th>Take USD</th><th>Target</th><th>Actual</th><th>A</th><th>B</th><th>P</th><th>Momentum</th><th>V</th><th>Boost</th></tr></thead>
 <tbody id="positions"></tbody></table></div></section>
 <section><div class="row"><h2>Decision history</h2><nav aria-label="Decisions"><button id="newer">Newer</button><button id="older">Older</button></nav></div>
 <div class="scroll" tabindex="0" role="region" aria-label="Decisions"><table>
@@ -75,13 +74,12 @@ const el = id => document.getElementById(id)
 const money = x => (x<0?'−':'')+'€'+Math.abs(x).toFixed(x && Math.abs(x)<.01 ? 5 : 2)
 const pct = x => x == null ? '—' : (100*x).toFixed(x && Math.abs(x)<.00005 ? 4 : 2)+'%'
 const date = ts => new Date(ts*1000).toISOString().slice(0,19).replace('T',' ')
-const assets = ['BTC','ETH']
 let page = 0, period = 1, data, refs, request = 0
 
 function chart(){
   if(!data?.points) return
   const points = data.points
-  const series = [['Dynamic','#80e5d1',points]]
+  const series = [[data.version,'#80e5d1',points]]
   const completed = points.slice(0,-1)
   let note = 'Intraday samples. Select a daily range to compare closing values.'
   if(period !== 1){
@@ -134,24 +132,23 @@ function render(capital){
   const state=stale?'Stale':d.paused?'Paused':'Monitoring'
   el('stamp').textContent=`${state} · ${date(d.ts)} UTC`
   el('warning').textContent=[d.error?.[1], stale && 'No recent samples. Check the worker.',
-    assets.some(s=>a[s].stopped) && 'A ledger is stopped.',!d.signals && 'Signals unavailable.'].filter(Boolean).join(' ')
+    a.stopped && 'The paper account is stopped.',!d.signals && 'Signals unavailable.'].filter(Boolean).join(' ')
   const metrics=[['Equity',money(a.nav)],['Total return',pct(a.nav/capital-1)],['Drawdown',pct(a.dd)],['Worst drawdown',pct(a.worst)]]
   el('metrics').innerHTML=metrics.map(([k,v])=>`<div><small>${k}</small><b>${v}</b></div>`).join('')
-  const units=(s,n)=>(n*d.steps[s]).toFixed(s==='BTC'?4:3)
-  const exposure=s=>a[s].lots*d.steps[s]*a[s].mid/d.fx
-  const costs=[['Gross exposure',money(Math.abs(exposure('BTC'))+Math.abs(exposure('ETH')))],
-    ['Net exposure',money(exposure('BTC')+exposure('ETH'))],['Peak equity',money(a.peak)],
+  const units=n=>(n*d.step).toFixed(4)
+  const exposure=a.lots*d.step*a.mid/d.fx
+  const costs=[['Gross exposure',money(Math.abs(exposure))],
+    ['Net exposure',money(exposure)],['Peak equity',money(a.peak)],
     ['Fees',money(d.commission)],['Spread',money(d.spread)],['Funding cost',money(d.funding)],['EUR/USD',d.fx.toFixed(5)]]
   el('costs').innerHTML=costs.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join('')
   el('funding').textContent=`Funding since ${date(d.funding_since)} UTC. Negative = received.`+(d.estimated?' Includes estimated rates.':'')
-  el('positions').innerHTML=assets.map(s=>{
-    const l=a[s], t=d.signals?.[s]
-    return `<tr><th scope="row">${s}</th><td>${l.mid.toFixed(2)}</td><td class="${l.lots<0?'down':'up'}">${units(s,l.lots)}</td>
-      <td>${pct(t?.target)}</td><td>${pct(l.nav>0?exposure(s)/l.nav:null)}</td>
+  const t=d.signals?.BTC
+  el('positions').innerHTML=`<tr><th scope="row">${a.mid.toFixed(2)}</th><td class="${a.lots<0?'down':'up'}">${units(a.lots)}</td>
+      <td>${a.stop?.toFixed(2)??'—'}</td><td>${a.take?.toFixed(2)??'—'}</td>
+      <td>${pct(t?.target)}</td><td>${pct(a.nav>0?exposure/a.nav:null)}</td>
       ${['a','b','p','mom','vol'].map(k=>`<td>${pct(t?.[k])}</td>`).join('')}<td>${!t?'—':t.boost?'2×':'Off'}</td></tr>`
-  }).join('')
-  el('historyRows').innerHTML=d.decisions.map(([ts,s,l])=>`<tr><th scope="row">${date(ts)}</th><td>${s}</td>
-    <td>${l.reason.replace('_',' ')}</td><td>${units(s,l.before)}</td><td>${units(s,l.lots)}</td>
+  el('historyRows').innerHTML=d.decisions.map(([ts,l])=>`<tr><th scope="row">${date(ts)}</th><td>BTC</td>
+    <td>${l.reason.replace('_',' ')}</td><td>${units(l.before)}</td><td>${units(l.lots)}</td>
     <td>${l.fill?.toFixed(2)??'—'}</td><td>${l.commission.toFixed(5)}</td><td>${l.spread.toFixed(5)}</td></tr>`).join('') ||
     '<tr><td colspan="8">No decisions recorded yet.</td></tr>'
   el('newer').disabled=page===0
@@ -160,10 +157,10 @@ function render(capital){
 }
 
 async function load(){
-  const id=++request, capital=el('capital').value
+  const id=++request
   document.querySelectorAll('#range button').forEach(b=>b.setAttribute('aria-pressed',+b.value===period))
   try{
-    const response=await fetch(`/report/${capital}/${period}/${page}`)
+    const response=await fetch(`/report/${period}/${page}`)
     if(!response.ok) throw Error()
     const result=await response.json()
     if(id!==request) return
@@ -171,10 +168,10 @@ async function load(){
     el('content').hidden=!data.account
     if(!data.account){
       el('stamp').textContent='Waiting for the first sample'
-      el('warning').textContent=data.error?.[1]??'Start the Dynamic worker to collect paper data.'
+      el('warning').textContent=data.error?.[1]??'Start the V10-final worker to collect paper data.'
       return
     }
-    el('capital').options[0].textContent=`Shadow $${data.shadow_usd}`
+    el('capital').textContent=`Starting capital: ${money(data.initial)}`
     render(data.initial)
     if(period!==1 && data.points.length>2){
       try{refs=await (await fetch('/benchmarks')).json()}catch{refs={}}
@@ -187,7 +184,6 @@ async function load(){
     el('warning').textContent='Journal unavailable. Retrying in one minute.'
   }
 }
-el('capital').onchange=()=>{page=0;load()}
 el('newer').onclick=()=>{page=Math.max(0,page-1);load()}
 el('older').onclick=()=>{page++;load()}
 el('range').onclick=e=>{if(e.target.tagName==='BUTTON'){period=+e.target.value;load()}}

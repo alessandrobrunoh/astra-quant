@@ -3,19 +3,20 @@ import logging
 import os
 import time
 
-from . import service, store
-from .replay import verify
+from . import VERSION, service, store
+from .replay import replay
 
 
 def main():
-    parser = argparse.ArgumentParser(description="V10 Dynamic · paper only")
+    parser = argparse.ArgumentParser(description=f"{VERSION} · paper only")
     parser.add_argument("command", choices=["run", "once", "status", "replay", "pause", "resume"])
     parser.add_argument("--archive", default=os.getenv("V10_ARCHIVE"))
+    parser.add_argument("--hourly", action="store_true", help="replay 2026 with public Kraken hourly bars")
     args = parser.parse_args()
     if args.command == "replay":
         if not args.archive:
             parser.error("replay requires --archive")
-        verify(args.archive)
+        replay(args.archive, args.hourly)
         return
     db = store.connect()
     if args.command in ("pause", "resume"):
@@ -34,7 +35,7 @@ def main():
     while True:
         try:
             state = service.cycle(db, args.archive, fee)
-            logging.info("PAPER %s", {k: round(a["nav"], 2) for k, a in state["accounts"].items()})
+            logging.info("PAPER %s EUR %.2f", VERSION, state["account"]["nav"])
         except Exception as exc:
             db.execute("INSERT INTO errors(ts,message) VALUES(%s,%s)", (int(time.time()), str(exc)))
             logging.exception("PAPER cycle failed")

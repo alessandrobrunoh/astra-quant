@@ -1,11 +1,33 @@
 """Index indicators by close date, targets by execution date (UTC)."""
 
+from decimal import Decimal, ROUND_HALF_UP
+
 import numpy as np
 import pandas as pd
 
-from . import ASSETS
+from . import ASSETS, BTC, STEPS
 
 DAY = pd.Timedelta(days=1)
+STEP = Decimal(str(STEPS[BTC]))
+
+
+def btc_change(equity, target, mid, ask, held):
+    """Signed BTC change for paper and production, expressed in BTC, not lots."""
+    lots = (equity * target / mid - held) / STEP
+    delta = lots.quantize(Decimal(1), ROUND_HALF_UP) * STEP
+    if abs(held + delta) * ask > equity:
+        delta = int(lots) * STEP
+    if target and held + delta == 0 and STEP * ask <= equity:
+        delta = STEP.copy_sign(target) - held
+    if held * delta < 0:
+        # A reversal must flatten first, never cross through zero.
+        delta = max(-abs(held), min(abs(held), delta))
+    return delta
+
+
+def exit_distances(sigma):
+    """Fractional stop and take distances before exchange-specific margin limits."""
+    return min(Decimal(".12"), max(Decimal(".05"), 4 * sigma)), min(Decimal(".5"), 6 * sigma)
 
 
 def band(raw):
