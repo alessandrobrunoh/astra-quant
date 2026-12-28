@@ -1,0 +1,5 @@
+**
+!requirements.txt
+!astra/
+!astra/*.py
+!astra/*.html
