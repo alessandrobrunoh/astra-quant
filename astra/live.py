@@ -4,7 +4,7 @@ import logging
 
 import argparse
 from contextlib import closing
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import fcntl
 import json
 import os
@@ -98,7 +98,11 @@ def plan(asset, sample, actual, books):
     # It independently gates any increase, without using leveraged buying power.
     equity = max(Decimal(0), number(actual["equity"]))
     budget = equity / 2
-    delta = int((budget * target / mid - held) / step) * step
+    lots = (budget * target / mid - held) / step
+    # Nearest contract step; round toward zero if that would breach the asset budget.
+    delta = int(lots.quantize(Decimal(1), ROUND_HALF_UP)) * step
+    if abs(held + delta) * number(book["ask"]) > budget:
+        delta = int(lots) * step
     if held * delta < 0:
         # A reversal must first flatten. Never open the opposite side in the same decision.
         delta = max(-abs(held), min(abs(held), delta))
@@ -242,7 +246,11 @@ def submit(db, directory, ts, order):
     with db:
         db.execute("UPDATE intents SET exchange_id=? WHERE client=?", (response.get("order_id"), client))
     actual = account()
-    if (response.get("status") != "executed" or not response.get("order_id")
+    # Kraken reports a filled FOK as "placed" with EXECUTION events covering its size.
+    filled = sum(number(e["amount"]) for e in response.get("orderEvents") or [] if e.get("type") == "EXECUTION")
+    if ((response.get("status") != "executed"
+         and not (response.get("status") == "placed" and filled == number(order["size"])))
+            or not response.get("order_id")
             or actual["orders"] or actual["sizes"][asset] != number(order["after"])):
         raise Blocked("Execution not confirmed; inspect pending journal and Kraken fills")
     with db:
@@ -253,7 +261,9 @@ def submit(db, directory, ts, order):
 
 def event(db, kind, message):
     with db:
-        db.execute("INSERT INTO events VALUES(?,?,?)", (int(time.time()), kind, str(message)[:500]))
+        # ts is the primary key: nudge events that share a second.
+        db.execute("INSERT INTO events SELECT max(?, coalesce(max(ts)+1, 0)),?,? FROM events",
+                   (int(time.time()), kind, str(message)[:500]))
 
 
 def tick(db, directory):

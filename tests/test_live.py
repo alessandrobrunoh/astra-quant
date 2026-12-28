@@ -82,7 +82,19 @@ class Supervised(unittest.TestCase):
     def test_live_sizes_from_real_equity_not_shadow(self):
         self.actual.update(equity=live.number("52.6997"), margin=live.number("52.6997"))
         order = live.plan("BTC", self.sample, self.actual, self.books)
-        self.assertEqual(live.number(order["size"]), live.number(".0004"))
+        self.assertEqual(live.number(order["size"]), live.number(".0005"))
+
+    def test_rounds_to_nearest_step_within_budget(self):
+        self.actual.update(equity=live.number("52.7"), margin=live.number("52.7"))
+        def size(asset, target):
+            self.sample["signals"][asset]["target"] = target
+            return live.number(live.plan(asset, self.sample, self.actual, self.books)["after"])
+        self.assertEqual(size("ETH", -.045), live.number("-.001"))  # 0.79 lots
+        self.assertEqual(size("ETH", .045), live.number(".001"))
+        with self.assertRaisesRegex(broker.Blocked, "step"):
+            size("BTC", -.045)  # 0.25 lots
+        # 17.57 lots would round to 18 and exceed half the equity: keep 17.
+        self.assertEqual(size("ETH", 1), live.number(".017"))
 
     def test_free_margin_still_blocks_increase(self):
         self.actual.update(equity=live.number("52.6997"), margin=live.number("3"))
@@ -170,16 +182,20 @@ class Unattended(unittest.TestCase):
             if endpoint == "cancelallordersafter":
                 return {"status": {"triggerTime": "armed"}}
             sent.append(fields)
-            self.actual["sizes"]["BTC"] = -live.number(fields["size"])
-            return {"sendStatus": {"status": "executed", "order_id": "id"}}
+            asset = {"PF_XBTUSD": "BTC", "PF_ETHUSD": "ETH"}[fields["symbol"]]
+            self.actual["sizes"][asset] = -live.number(fields["size"])
+            # Shape of a real filled FOK reply.
+            return {"sendStatus": {"status": "placed", "order_id": "id" + asset, "orderEvents": [
+                {"type": "EXECUTION", "amount": float(fields["size"])}]}}
         with patch("astra.live.snapshot_for_review", return_value=(800000, self.sample, self.actual, self.books)), \
              patch("astra.live.account", return_value=self.actual), \
+             patch("astra.live.notify.send") as notified, \
              patch("astra.live.broker.futures", side_effect=broker_call):
             live.tick(self.db, self.directory)
             live.tick(self.db, self.directory)
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["symbol"], "PF_XBTUSD")
-        self.assertEqual(self.send_count(), 1)
+        self.assertEqual([s["symbol"] for s in sent], ["PF_XBTUSD", "PF_ETHUSD"])
+        self.assertEqual(self.send_count(), 2)
+        self.assertEqual(notified.call_count, 2)
 
     def send_count(self):
         return self.db.execute("SELECT count(*) FROM intents WHERE status='filled'").fetchone()[0]
