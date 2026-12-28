@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import time
 
-from . import service
+from . import service, trial
 from .replay import verify
 
 
@@ -31,7 +31,9 @@ def main():
         return
     db = service.connect(directory / "paper.sqlite")
     if args.command == "status":
-        raise SystemExit(0 if service.status(db) else 1)
+        healthy = service.status(db)
+        print(*trial.lines(directory), sep="\n")
+        raise SystemExit(0 if healthy else 1)
     fee = float(os.getenv("TAKER_FEE", ".0005"))
     if not 0 <= fee < .1:
         parser.error("Invalid TAKER_FEE fraction")

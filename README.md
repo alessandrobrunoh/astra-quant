@@ -75,6 +75,15 @@ Pause takes effect at the next cycle, persists across restarts and **does not fl
 
 The process sleeps 120 seconds after each cycle. Compose restarts exited containers unless explicitly stopped. A health check reports stale data after 420 seconds, unresolved cycle errors, missing signals or a stopped leg. A paused, up-to-date process is healthy. **Unhealthy is not an automatic restart**: monitor `docker compose ps` and logs externally. Public API failures are logged and retried. Check host time, connectivity, missing candles, funding history and contract changes before intervening.
 
+### V11 paper trial
+
+`astra/trial.py` compares two **simulated** BTC-only accounts on the same signal, prices, fees and funding, each starting from EUR 500 converted to USD at the first sample. Both size positions like the live bot (nearest contract step, at least one, reversals flatten first). They differ only in their exits:
+
+- **v10:** the live exits, a stop at 4 and a take profit at 6 daily volatilities from the average entry.
+- **v11:** no take profit; the stop trails the best price since entry at the same distance and never loosens.
+
+Exit prices are set once per UTC day and checked against the mid price every cycle, so spikes between two samples are missed. The isolated-margin limit on the live stop is not modelled. The trial has its own journal, `trial.sqlite`; a failure is logged and never affects the paper sample that live trading reads. It cannot send orders. Results appear in `python -m astra status` and in the Telegram `/paper` command.
+
 ## Persistence and maintenance
 
 The container runs as UID 10001 with a read-only root filesystem. Keep one writer and a local named volume `paper` mounted at `/data`. SQLite and an exclusive file lock protect the journal. Keep the same Compose project name when upgrading; another name creates a separate volume. Do not use `docker compose down -v` unless you intend to erase the forward test.

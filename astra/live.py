@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-from . import ASSETS, STEPS, broker, market, notify, telegram
+from . import ASSETS, STEPS, broker, market, notify, telegram, trial
 from .broker import Blocked
 
 # Assets with real orders; equity is split equally between them. The paper ledgers keep both.
@@ -360,7 +360,7 @@ def report(db, directory, actual, command):
         for name, a in sample["accounts"].items():
             out.append(f"{name}: {a['nav']:.2f} EUR ({a['nav']/a.get('initial', 100 if name != 'shadow' else 10.3)-1:+.2%}) "
                        f"DD {a['dd']:.2%} | " + ", ".join(f"{s} {a[s]['lots']}" for s in ASSETS))
-        return "\n".join(out)
+        return "\n".join(out + trial.lines(directory))
     if command == "/pausa":
         Path("live-state/PAUSE").touch()
         return "Pausa attiva dal prossimo ciclo. Le posizioni restano aperte."

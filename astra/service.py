@@ -2,10 +2,11 @@ import json
 import logging
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from zipfile import ZipFile
 
-from . import ASSETS, CAPITALS, SHADOW_USD, STEPS, market
+from . import ASSETS, CAPITALS, SHADOW_USD, STEPS, market, trial
 from .accounting import hourly_cost, mark
 from .replay import seed
 from .strategy import signals
@@ -129,7 +130,14 @@ def cycle(db, directory, archive, fee):
     quote = market.snapshot(previous.get("ts"), previous.get("rates"))
     if quote[0] // market.DAY * market.DAY != day:
         raise ValueError("UTC rollover during update; retry")
-    state = record(db, previous, quote, targets, fee, (directory / "PAUSE").exists())
+    paused = (directory / "PAUSE").exists()
+    state = record(db, previous, quote, targets, fee, paused)
+    try:
+        with closing(trial.connect(directory / trial.FILE)) as journal:
+            trial.update(journal, quote, targets, fee, paused)
+    except Exception:
+        # Live trading reads the sample recorded above; the V11 trial must never spoil it.
+        logging.exception("V11 paper trial failed")
     if targets is None:
         raise error
     return state
