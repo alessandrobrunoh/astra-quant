@@ -10,6 +10,18 @@ from astra import broker, live, store
 from database import connect, schema
 
 
+class SignalReport(unittest.TestCase):
+    def test_signals_do_not_require_live_reconciliation(self):
+        sample = dict(ts=100, fx=1, signals={"BTC": dict(
+            target=-.1, a=0, b=0, p=0, mom=0, vol=0, boost=False)})
+        with patch.object(live, "snapshot_for_review", side_effect=AssertionError), \
+                patch.object(live.market, "snapshot", return_value=(
+                    100, None, {"BTC": {"bid": 99, "ask": 101}}, None)), \
+                patch.object(live, "verified_sample", return_value=sample), \
+                patch.object(live.time, "time", return_value=100):
+            self.assertIn("BTC: target -10.0%", live.report(None, {}, "/segnali"))
+
+
 class Rest(unittest.TestCase):
     @patch("astra.broker.HTTPSConnection")
     @patch("astra.broker.credentials")
@@ -40,6 +52,14 @@ class Rest(unittest.TestCase):
 
 
 class Supervised(unittest.TestCase):
+    def test_not_filled_intent_does_not_change_position_or_block_reconciliation(self):
+        self.db.execute("INSERT INTO intents VALUES(%s,%s,%s,%s,%s,%s)",
+                        (9, "BTC", "rejected", json.dumps(self.plan), "not_filled", "x"))
+        live.reconcile(self.db, self.actual)
+        self.db.execute("UPDATE intents SET status='pending' WHERE client='rejected'")
+        with self.assertRaisesRegex(broker.Blocked, "Unresolved intent rejected"):
+            live.reconcile(self.db, self.actual)
+
     def setUp(self):
         self.db = connect(self)
         self.actual = dict(sizes={"BTC": 0, "ETH": 0}, orders=0,

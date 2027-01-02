@@ -121,7 +121,7 @@ def expected_sizes(db):
 def reconcile(db, actual):
     if actual["orders"]:
         raise Blocked("Open orders on account; inspect Kraken before continuing")
-    row = db.execute("SELECT client FROM intents WHERE status!='filled'").fetchone()
+    row = db.execute("SELECT client FROM intents WHERE status NOT IN ('filled', 'not_filled')").fetchone()
     if row:
         raise Blocked(f"Unresolved intent {row[0]}; inspect fills, never resubmit blindly")
     expected = expected_sizes(db)[0]
@@ -348,7 +348,12 @@ def report(db, actual, command):
                 f"Ordini aperti: {actual['orders']}\nPosizioni: {p}\nUscite su Kraken: {stops}\n"
                 f"Stato: {'IN PAUSA' if paused(db) else 'ATTIVO'}")
     if command == "/segnali":
-        ts, sample, _, books = snapshot_for_review(db)
+        # Reporting must not require a reconciled trading account.
+        ts, _, books, _ = market.snapshot(None, assets=TRADED)
+        try:
+            sample = verified_sample(db, ts)
+        except Blocked as exc:
+            return f"Segnali non disponibili: {exc}"
         age = int(time.time()) - sample["ts"]
         lines = [f"Segnali di oggi (aggiornati {age}s fa, cambio {sample['fx']:.4f}):"]
         for s in TRADED:
@@ -434,6 +439,12 @@ def submit(db, ts, order):
          and not (response.get("status") == "placed" and filled == number(order["size"])))
             or not response.get("order_id")
             or actual["orders"] or actual["sizes"][asset] != number(order["after"])):
+        logging.warning(
+            "Unconfirmed entry client=%s exchange_id=%s status=%s executed_size=%s "
+            "position=%s expected_position=%s other_orders=%s",
+            client, response.get("order_id"), response.get("status"), filled,
+            actual["sizes"][asset], order["after"], actual["orders"],
+        )
         raise Blocked("Execution not confirmed; inspect pending journal and Kraken fills")
     with db.transaction():
         db.execute("UPDATE intents SET status='filled' WHERE client=%s", (client,))
